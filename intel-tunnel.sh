@@ -1,8 +1,3 @@
-
-
-
-نماد SH
-intel-tunnel
 #!/usr/bin/env bash
 set -e
 
