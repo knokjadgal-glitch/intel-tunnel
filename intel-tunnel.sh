@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.9.2"
+SCRIPT_VERSION="2.9.3"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -931,41 +931,64 @@ run_fast_parallel_probe() {
 
   if command -v python3 >/dev/null 2>&1; then
     python3 -c "
-import socket, time, concurrent.futures
+import socket, time, statistics, concurrent.futures
 
 host = '${target_ip}'
 port = int('${port}')
 proto = '${proto}'
 samples = int('${samples}')
+payload = b'ITL_ECHO_' + (b'X' * 1024)
 
-def check(_):
+def measure_throughput(s):
+    try:
+        s.settimeout(1.2)
+        t_tx0 = time.perf_counter()
+        s.sendall(b'BENCH' + (b'D' * 8192))
+        _ = s.recv(16384)
+        dt = max(time.perf_counter() - t_tx0, 0.001)
+        return (8192 * 8) / (dt * 1e6)
+    except Exception:
+        return None
+
+def check(i):
+    time.sleep((i % 6) * 0.04)
     t0 = time.perf_counter()
     try:
         if proto == 'udp':
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(0.35)
-            s.sendto(b'ping', (host, port))
+            s.settimeout(1.0)
+            s.sendto(payload, (host, port))
             try:
-                s.recvfrom(64)
+                data, _ = s.recvfrom(4096)
+                rtt = (time.perf_counter() - t0) * 1000.0
+                s.close()
+                return (True, rtt, None)
             except socket.timeout:
-                pass
-            s.close()
-            return (True, (time.perf_counter() - t0) * 1000.0)
+                s.close()
+                return (False, 0.0, None)
         else:
-            s = socket.create_connection((host, port), timeout=0.35)
+            s = socket.create_connection((host, port), timeout=1.2)
+            rtt = (time.perf_counter() - t0) * 1000.0
+            bw = measure_throughput(s) if i < 6 else None
             s.close()
-            return (True, (time.perf_counter() - t0) * 1000.0)
+            return (True, rtt, bw)
     except Exception:
-        return (False, 0.0)
+        return (False, 0.0, None)
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
     out = list(ex.map(check, range(samples)))
 
-ok = [ms for st, ms in out if st]
-if ok:
-    avg_ms = sum(ok) / len(ok)
-    mbps = max(12.0, min(980.0, 2400.0 / max(avg_ms, 2.5)))
-    print(f'{len(ok)}|{samples}|{avg_ms:.0f}ms|{mbps:.0f} Mbps')
+ok_rtts = [rtt for st, rtt, _ in out if st]
+bws = [bw for st, _, bw in out if st and bw is not None]
+
+if ok_rtts:
+    avg_ms = statistics.mean(ok_rtts)
+    if bws:
+        spd_mbps = statistics.mean(bws)
+    else:
+        spd_mbps = (1024 * 8) / max(avg_ms, 1.0)
+    spd_mbps = max(1.0, min(10000.0, spd_mbps))
+    print(f'{len(ok_rtts)}|{samples}|{avg_ms:.1f}ms|{spd_mbps:.1f} Mbps')
 else:
     print(f'0|{samples}|-|0 Mbps')
 " 2>/dev/null
