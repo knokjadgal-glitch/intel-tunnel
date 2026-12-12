@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.5.0"
+SCRIPT_VERSION="2.6.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -22,7 +22,7 @@ fi
 setup_env() {
   mkdir -p "$INSTALL_DIR" "$TUNNELS_DIR"
   echo "$SCRIPT_VERSION" > "$VERSION_FILE"
-  if [ -f "$0" ] && [ "$0" != "$INSTALL_DIR/menu.sh" ]; then
+  if [ -f "$0" ] && [ "$0" != "$INSTALL_DIR/menu.sh" ] && [ "$0" != "$BIN_ALIAS" ]; then
     cp -f "$0" "$INSTALL_DIR/menu.sh"
   fi
   if [ -f "$INSTALL_DIR/menu.sh" ]; then
@@ -174,10 +174,10 @@ func handleKharejConn(tunnelConn net.Conn, key []byte) {
 }
 
 func runIran(tport, kharejIP string, fports []string, key []byte) {
-	if kharejIP == "" {
-		log.Fatalf("Kharej IP required")
+	remoteAddr := ""
+	if kharejIP != "" {
+		remoteAddr = net.JoinHostPort(kharejIP, tport)
 	}
-	remoteAddr := net.JoinHostPort(kharejIP, tport)
 
 	var wg sync.WaitGroup
 	for _, p := range fports {
@@ -215,8 +215,33 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	binary.BigEndian.PutUint16(portHeader, portNum)
 
 	dialer := net.Dialer{Timeout: 3 * time.Second, KeepAlive: 10 * time.Second}
-	tunnelConn, err := dialer.Dial("tcp", remoteAddr)
-	if err != nil {
+	var tunnelConn net.Conn
+	var err error
+	if remoteAddr != "" {
+		tunnelConn, err = dialer.Dial("tcp", remoteAddr)
+		if err != nil {
+			return
+		}
+	} else {
+		tunnelConn, err = dialer.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", portNum))
+		if err != nil {
+			return
+		}
+		defer tunnelConn.Close()
+		tuneTCP(tunnelConn)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer tunnelConn.Close()
+			_, _ = io.Copy(tunnelConn, userConn)
+		}()
+		go func() {
+			defer wg.Done()
+			defer userConn.Close()
+			_, _ = io.Copy(userConn, tunnelConn)
+		}()
+		wg.Wait()
 		return
 	}
 	defer tunnelConn.Close()
@@ -459,7 +484,7 @@ create_tunnel() {
 
   if [ "$LOC_CHOICE" == "1" ]; then
     MODE="iran"
-    read -rp "Kharej IP: " REMOTE_IP
+    REMOTE_IP=""
     read -rp "Tunnel Port [8443]: " TUNNEL_PORT
     TUNNEL_PORT=${TUNNEL_PORT:-8443}
     read -rp "Forward Ports (e.g. 2053,443): " FORWARD_PORTS
@@ -468,7 +493,8 @@ create_tunnel() {
     TUNNEL_PASS=${TUNNEL_PASS:-MySuperSecretKey2026!}
   elif [ "$LOC_CHOICE" == "2" ]; then
     MODE="kharej"
-    REMOTE_IP="0.0.0.0"
+    read -rp "Iran IP: " REMOTE_IP
+    REMOTE_IP=${REMOTE_IP:-0.0.0.0}
     read -rp "Tunnel Port [8443]: " TUNNEL_PORT
     TUNNEL_PORT=${TUNNEL_PORT:-8443}
     read -rp "PasarGuard Node Ports (e.g. 2053,443): " FORWARD_PORTS
