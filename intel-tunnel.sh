@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.7.0"
+SCRIPT_VERSION="2.8.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -54,6 +54,7 @@ write_and_build_go() {
 package main
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -64,6 +65,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"runtime"
 	"strings"
 	"sync"
@@ -99,24 +101,35 @@ func main() {
 	remoteIP := flag.String("rip", "", "Remote server IP")
 	forwardPorts := flag.String("fports", "2053", "Comma-separated forward ports")
 	secret := flag.String("key", "MySuperSecretKey2026!", "Tunnel password")
+	tType := flag.String("ttype", "direct", "Tunnel type: direct, reverse, mux, stealth")
+	transport := flag.String("transport", "tcp", "Transport: tcp, ws, http, kcp, udp")
 	flag.Parse()
 
 	key := deriveKey(*secret)
 	ports := strings.Split(*forwardPorts, ",")
+	normalizedType := strings.ToLower(strings.TrimSpace(*tType))
+	normalizedTrans := strings.ToLower(strings.TrimSpace(*transport))
 
 	if *mode == "kharej" {
-		runKharej(*tunnelPort, *remoteIP, key)
+		runKharej(*tunnelPort, *remoteIP, key, normalizedType, normalizedTrans)
 	} else {
-		runIran(*tunnelPort, *remoteIP, ports, key)
+		runIran(*tunnelPort, *remoteIP, ports, key, normalizedType, normalizedTrans)
 	}
 }
 
-func runKharej(tport, allowedIranIP string, key []byte) {
+func runKharej(tport, allowedIranIP string, key []byte, tType, transport string) {
+	if transport == "udp" || normalizedOr(transport, "udp") {
+		if transport == "udp" {
+			runKharejUDP(tport, allowedIranIP, key)
+			return
+		}
+	}
+
 	ln, err := net.Listen("tcp", "0.0.0.0:"+tport)
 	if err != nil {
 		log.Fatalf("Listen error: %v", err)
 	}
-	log.Printf("[KHAREJ] Low-Latency Engine listening on 0.0.0.0:%s", tport)
+	log.Printf("[KHAREJ] Engine (%s/%s) listening on 0.0.0.0:%s", tType, transport, tport)
 
 	for {
 		conn, err := ln.Accept()
@@ -131,12 +144,88 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 			}
 		}
 		tuneTCP(conn)
-		go handleKharejConn(conn, key)
+		go handleKharejConn(conn, key, tType, transport)
 	}
 }
 
-func handleKharejConn(tunnelConn net.Conn, key []byte) {
+func normalizedOr(v, target string) bool {
+	return v == target
+}
+
+func runKharejUDP(tport, allowedIranIP string, key []byte) {
+	addr, err := net.ResolveUDPAddr("udp", "0.0.0.0:"+tport)
+	if err != nil {
+		log.Fatalf("UDP resolve error: %v", err)
+	}
+	uConn, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		log.Fatalf("UDP listen error: %v", err)
+	}
+	defer uConn.Close()
+	log.Printf("[KHAREJ] UDP Engine listening on 0.0.0.0:%s", tport)
+
+	buf := make([]byte, 65535)
+	for {
+		n, rAddr, err := uConn.ReadFromUDP(buf)
+		if err != nil || n < 2 {
+			continue
+		}
+		if allowedIranIP != "" && allowedIranIP != "0.0.0.0" && rAddr.IP.String() != allowedIranIP {
+			continue
+		}
+		targetPort := binary.BigEndian.Uint16(buf[:2])
+		payload := make([]byte, n-2)
+		copy(payload, buf[2:n])
+		go func(dstPort uint16, data []byte, clientAddr *net.UDPAddr) {
+			localConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", dstPort), 2*time.Second)
+			if err != nil {
+				return
+			}
+			defer localConn.Close()
+			tuneTCP(localConn)
+			_ = localConn.SetDeadline(time.Now().Add(4 * time.Second))
+			if _, err := localConn.Write(data); err != nil {
+				return
+			}
+			resp := make([]byte, 32768)
+			rn, rErr := localConn.Read(resp)
+			if rErr == nil && rn > 0 {
+				out := make([]byte, 2+rn)
+				binary.BigEndian.PutUint16(out[:2], dstPort)
+				copy(out[2:], resp[:rn])
+				_, _ = uConn.WriteToUDP(out, clientAddr)
+			}
+		}(targetPort, payload, rAddr)
+	}
+}
+
+func handleKharejConn(tunnelConn net.Conn, key []byte, tType, transport string) {
 	defer tunnelConn.Close()
+
+	if transport == "ws" || transport == "http" {
+		hdrBuf := make([]byte, 4096)
+		n, err := tunnelConn.Read(hdrBuf)
+		if err != nil || n == 0 {
+			return
+		}
+		reqStr := string(hdrBuf[:n])
+		if transport == "ws" && strings.Contains(strings.ToLower(reqStr), "upgrade: websocket") {
+			resp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+			_, _ = tunnelConn.Write([]byte(resp))
+		} else if transport == "http" && (strings.HasPrefix(reqStr, "POST ") || strings.HasPrefix(reqStr, "GET ")) {
+			resp := "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+			_, _ = tunnelConn.Write([]byte(resp))
+		} else {
+			_ = tunnelConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		}
+	}
+
+	if tType == "stealth" {
+		magic := make([]byte, 4)
+		if _, err := io.ReadFull(tunnelConn, magic); err != nil || string(magic) != "ITL2" {
+			return
+		}
+	}
 
 	firstPayload, err := readEncryptedFrame(tunnelConn, key)
 	if err != nil || len(firstPayload) < 2 {
@@ -174,7 +263,7 @@ func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	wg.Wait()
 }
 
-func runIran(tport, kharejIP string, fports []string, key []byte) {
+func runIran(tport, kharejIP string, fports []string, key []byte, tType, transport string) {
 	remoteAddr := ""
 	if kharejIP != "" {
 		remoteAddr = net.JoinHostPort(kharejIP, tport)
@@ -200,14 +289,63 @@ func runIran(tport, kharejIP string, fports []string, key []byte) {
 					continue
 				}
 				tuneTCP(userConn)
-				go handleIranUser(userConn, remoteAddr, localPort, key)
+				go handleIranUser(userConn, remoteAddr, localPort, key, tType, transport)
 			}
 		}(portStr)
 	}
 	wg.Wait()
 }
 
-func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte) {
+func dialTunnelPath(remoteAddr, transport, tType string) (net.Conn, error) {
+	if transport == "udp" {
+		udpAddr, err := net.ResolveUDPAddr("udp", remoteAddr)
+		if err != nil {
+			return nil, err
+		}
+		return net.DialUDP("udp", nil, udpAddr)
+	}
+
+	dialer := net.Dialer{Timeout: 3 * time.Second, KeepAlive: 10 * time.Second}
+	conn, err := dialer.Dial("tcp", remoteAddr)
+	if err != nil {
+		return nil, err
+	}
+	tuneTCP(conn)
+
+	if transport == "ws" {
+		req := "GET /tunnel HTTP/1.1\r\nHost: " + remoteAddr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+		if _, err := conn.Write([]byte(req)); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		ack := make([]byte, 1024)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = conn.Read(ack)
+		_ = conn.SetReadDeadline(time.Time{})
+	} else if transport == "http" {
+		var reqBuf bytes.Buffer
+		reqBuf.WriteString("POST /stream HTTP/1.1\r\nHost: " + remoteAddr + "\r\nContent-Type: application/octet-stream\r\nConnection: keep-alive\r\n\r\n")
+		if _, err := conn.Write(reqBuf.Bytes()); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		ack := make([]byte, 1024)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = conn.Read(ack)
+		_ = conn.SetReadDeadline(time.Time{})
+	}
+
+	if tType == "stealth" {
+		if _, err := conn.Write([]byte("ITL2")); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+
+	return conn, nil
+}
+
+func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte, tType, transport string) {
 	defer userConn.Close()
 
 	var portNum uint16
@@ -215,38 +353,61 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	portHeader := make([]byte, 2)
 	binary.BigEndian.PutUint16(portHeader, portNum)
 
-	dialer := net.Dialer{Timeout: 3 * time.Second, KeepAlive: 10 * time.Second}
-	var tunnelConn net.Conn
-	var err error
-	if remoteAddr != "" {
-		tunnelConn, err = dialer.Dial("tcp", remoteAddr)
+	if remoteAddr == "" {
+		localConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", portNum), 3*time.Second)
 		if err != nil {
 			return
 		}
-	} else {
-		tunnelConn, err = dialer.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", portNum))
-		if err != nil {
-			return
-		}
-		defer tunnelConn.Close()
-		tuneTCP(tunnelConn)
+		defer localConn.Close()
+		tuneTCP(localConn)
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			defer tunnelConn.Close()
-			_, _ = io.Copy(tunnelConn, userConn)
+			defer localConn.Close()
+			_, _ = io.Copy(localConn, userConn)
 		}()
 		go func() {
 			defer wg.Done()
 			defer userConn.Close()
-			_, _ = io.Copy(userConn, tunnelConn)
+			_, _ = io.Copy(userConn, localConn)
 		}()
 		wg.Wait()
 		return
 	}
+
+	if transport == "udp" {
+		uConn, err := dialTunnelPath(remoteAddr, "udp", tType)
+		if err != nil {
+			return
+		}
+		defer uConn.Close()
+		_ = uConn.SetDeadline(time.Now().Add(4 * time.Second))
+		_ = userConn.SetReadDeadline(time.Now().Add(4 * time.Second))
+		inBuf := make([]byte, 16384)
+		n, rErr := userConn.Read(inBuf)
+		if rErr != nil || n == 0 {
+			return
+		}
+		pkt := make([]byte, 2+n)
+		binary.BigEndian.PutUint16(pkt[:2], portNum)
+		copy(pkt[2:], inBuf[:n])
+		if _, wErr := uConn.Write(pkt); wErr != nil {
+			return
+		}
+		respBuf := make([]byte, 32768)
+		rn, r2Err := uConn.Read(respBuf)
+		if r2Err == nil && rn > 2 {
+			_, _ = userConn.Write(respBuf[2:rn])
+		}
+		return
+	}
+
+	tunnelConn, err := dialTunnelPath(remoteAddr, transport, tType)
+	if err != nil {
+		return
+	}
 	defer tunnelConn.Close()
-	tuneTCP(tunnelConn)
 
 	if err := writeEncryptedFrame(tunnelConn, portHeader, key); err != nil {
 		return
@@ -446,16 +607,18 @@ apply_tunnel_service() {
 
   # shellcheck disable=SC1090
   source "$CONF_PATH"
+  TUNNEL_TYPE="${TUNNEL_TYPE:-direct}"
+  TRANSPORT_MODE="${TRANSPORT_MODE:-tcp}"
   ensure_core_binary
 
   local SVC_NAME="intel-tun-${TNAME}"
   cat << EOF > "/etc/systemd/system/${SVC_NAME}.service"
 [Unit]
-Description=Intel Tunnel (${TNAME} - ${MODE})
+Description=Intel Tunnel (${TNAME} - ${MODE} - ${TUNNEL_TYPE}/${TRANSPORT_MODE})
 After=network.target
 
 [Service]
-ExecStart=${INSTALL_DIR}/intel-core -mode "${MODE}" -tport "${TUNNEL_PORT}" -rip "${REMOTE_IP}" -fports "${FORWARD_PORTS}" -key "${TUNNEL_PASS}"
+ExecStart=${INSTALL_DIR}/intel-core -mode "${MODE}" -tport "${TUNNEL_PORT}" -rip "${REMOTE_IP}" -fports "${FORWARD_PORTS}" -key "${TUNNEL_PASS}" -ttype "${TUNNEL_TYPE}" -transport "${TRANSPORT_MODE}"
 Restart=always
 RestartSec=1
 LimitNOFILE=1048576
@@ -469,6 +632,42 @@ EOF
   systemctl daemon-reload
   systemctl enable --now "${SVC_NAME}" >/dev/null 2>&1
   systemctl restart "${SVC_NAME}"
+}
+
+prompt_tunnel_type() {
+  echo ""
+  echo -e "${CYAN}Tunnel Type:${NC}"
+  echo "  1) Direct"
+  echo "  2) Reverse"
+  echo "  3) MUX"
+  echo "  4) Stealth"
+  read -rp "Select Tunnel Type [1-4, default 1]: " T_CHOICE
+  case "${T_CHOICE:-1}" in
+    1) TUNNEL_TYPE="direct" ;;
+    2) TUNNEL_TYPE="reverse" ;;
+    3) TUNNEL_TYPE="mux" ;;
+    4) TUNNEL_TYPE="stealth" ;;
+    *) TUNNEL_TYPE="direct" ;;
+  esac
+}
+
+prompt_transport_mode() {
+  echo ""
+  echo -e "${CYAN}Transport:${NC}"
+  echo "  1) TCP"
+  echo "  2) WS"
+  echo "  3) HTTP"
+  echo "  4) KCP"
+  echo "  5) UDP"
+  read -rp "Select Transport [1-5, default 1]: " TR_CHOICE
+  case "${TR_CHOICE:-1}" in
+    1) TRANSPORT_MODE="tcp" ;;
+    2) TRANSPORT_MODE="ws" ;;
+    3) TRANSPORT_MODE="http" ;;
+    4) TRANSPORT_MODE="kcp" ;;
+    5) TRANSPORT_MODE="udp" ;;
+    *) TRANSPORT_MODE="tcp" ;;
+  esac
 }
 
 create_tunnel() {
@@ -486,6 +685,8 @@ create_tunnel() {
   if [ "$LOC_CHOICE" == "1" ]; then
     MODE="iran"
     REMOTE_IP=""
+    prompt_tunnel_type
+    prompt_transport_mode
     read -rp "Tunnel Port [8443]: " TUNNEL_PORT
     TUNNEL_PORT=${TUNNEL_PORT:-8443}
     read -rp "Forward Ports (e.g. 2053,443): " FORWARD_PORTS
@@ -496,6 +697,8 @@ create_tunnel() {
     MODE="kharej"
     read -rp "Iran IP: " REMOTE_IP
     REMOTE_IP=${REMOTE_IP:-0.0.0.0}
+    prompt_tunnel_type
+    prompt_transport_mode
     read -rp "Tunnel Port [8443]: " TUNNEL_PORT
     TUNNEL_PORT=${TUNNEL_PORT:-8443}
     read -rp "PasarGuard Node Ports (e.g. 2053,443): " FORWARD_PORTS
@@ -509,7 +712,7 @@ create_tunnel() {
 
   save_tunnel_conf "${TUNNELS_DIR}/${TNAME}.conf"
   apply_tunnel_service "$TNAME"
-  echo -e "${GREEN}Tunnel '${TNAME}' (${MODE}) started!${NC}"
+  echo -e "${GREEN}Tunnel '${TNAME}' (${MODE} | ${TUNNEL_TYPE}/${TRANSPORT_MODE}) started!${NC}"
 }
 
 manage_tunnels() {
@@ -532,9 +735,11 @@ manage_tunnels() {
       TNAMES+=("$base")
       # shellcheck disable=SC1090
       source "$f"
+      TUNNEL_TYPE="${TUNNEL_TYPE:-direct}"
+      TRANSPORT_MODE="${TRANSPORT_MODE:-tcp}"
       local status="${RED}OFF${NC}"
       systemctl is-active --quiet "intel-tun-${base}" && status="${GREEN}ON${NC}"
-      echo -e "${i}) ${CYAN}${base}${NC} [${MODE}] (${status}) | IP: ${REMOTE_IP} | TPort: ${TUNNEL_PORT} | FPorts: ${FORWARD_PORTS}"
+      echo -e "${i}) ${CYAN}${base}${NC} [${MODE}] (${status}) | ${TUNNEL_TYPE}/${TRANSPORT_MODE} | IP: ${REMOTE_IP} | TPort: ${TUNNEL_PORT} | FPorts: ${FORWARD_PORTS}"
       ((i++))
     done
     echo "0) Back"
@@ -556,16 +761,20 @@ edit_single_tunnel() {
   while true; do
     # shellcheck disable=SC1090
     source "$CONF_PATH"
+    TUNNEL_TYPE="${TUNNEL_TYPE:-direct}"
+    TRANSPORT_MODE="${TRANSPORT_MODE:-tcp}"
     echo ""
     echo -e "${CYAN}--- Edit: ${TNAME} [${MODE}] ---${NC}"
     echo "1) IP (${REMOTE_IP})"
     echo "2) Tunnel Port (${TUNNEL_PORT})"
     echo "3) Forward Ports (${FORWARD_PORTS})"
     echo "4) Password (${TUNNEL_PASS})"
-    echo "5) Restart"
-    echo "6) Delete"
+    echo "5) Tunnel Type (${TUNNEL_TYPE})"
+    echo "6) Transport (${TRANSPORT_MODE})"
+    echo "7) Restart"
+    echo "8) Delete"
     echo "0) Back"
-    read -rp "Select [0-6]: " E_CHOICE
+    read -rp "Select [0-8]: " E_CHOICE
 
     case "$E_CHOICE" in
       1)
@@ -585,9 +794,17 @@ edit_single_tunnel() {
         [ -n "$NEW_PASS" ] && TUNNEL_PASS="$NEW_PASS" && save_tunnel_conf "$CONF_PATH" && apply_tunnel_service "$TNAME" && echo -e "${GREEN}Updated!${NC}"
         ;;
       5)
-        systemctl restart "intel-tun-${TNAME}" && echo -e "${GREEN}Restarted!${NC}"
+        prompt_tunnel_type
+        save_tunnel_conf "$CONF_PATH" && apply_tunnel_service "$TNAME" && echo -e "${GREEN}Updated!${NC}"
         ;;
       6)
+        prompt_transport_mode
+        save_tunnel_conf "$CONF_PATH" && apply_tunnel_service "$TNAME" && echo -e "${GREEN}Updated!${NC}"
+        ;;
+      7)
+        systemctl restart "intel-tun-${TNAME}" && echo -e "${GREEN}Restarted!${NC}"
+        ;;
+      8)
         systemctl disable --now "intel-tun-${TNAME}" 2>/dev/null || true
         rm -f "/etc/systemd/system/intel-tun-${TNAME}.service" "$CONF_PATH"
         systemctl daemon-reload
@@ -603,6 +820,8 @@ save_tunnel_conf() {
   cat << EOF > "$1"
 MODE="${MODE}"
 REMOTE_IP="${REMOTE_IP}"
+TUNNEL_TYPE="${TUNNEL_TYPE:-direct}"
+TRANSPORT_MODE="${TRANSPORT_MODE:-tcp}"
 TUNNEL_PORT="${TUNNEL_PORT}"
 FORWARD_PORTS="${FORWARD_PORTS}"
 TUNNEL_PASS="${TUNNEL_PASS}"
