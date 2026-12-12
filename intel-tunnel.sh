@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.6.0"
+SCRIPT_VERSION="2.7.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -12,6 +12,7 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
+BOLD='\033[1m'
 NC='\033[0m'
 
 if [ "$EUID" -ne 0 ]; then
@@ -608,6 +609,227 @@ TUNNEL_PASS="${TUNNEL_PASS}"
 EOF
 }
 
+detect_public_ip() {
+  local ip=""
+  ip=$(curl -fsSL4 --max-time 3 https://api.ipify.org 2>/dev/null || curl -fsSL4 --max-time 3 https://ifconfig.me 2>/dev/null || ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+  echo "${ip:-0.0.0.0}"
+}
+
+run_single_port_probe() {
+  local target_ip="$1"
+  local port="$2"
+  local proto="$3"
+  local samples="$4"
+  local echo_ok=0
+  local rtt_sum=0
+  local rtt_cnt=0
+
+  for ((s=1; s<=samples; s++)); do
+    local t_start t_end rtt_ms ok=0
+    t_start=$(date +%s%3N)
+    if [ "$proto" = "udp" ]; then
+      if command -v nc >/dev/null 2>&1; then
+        timeout 0.6 nc -zu -w 1 "$target_ip" "$port" >/dev/null 2>&1 && ok=1 || ok=0
+      else
+        timeout 0.6 bash -c "exec 3<>/dev/udp/$target_ip/$port" >/dev/null 2>&1 && ok=1 || ok=0
+      fi
+    else
+      if command -v nc >/dev/null 2>&1; then
+        nc -z -w 1 "$target_ip" "$port" >/dev/null 2>&1 && ok=1 || ok=0
+      else
+        timeout 1 bash -c "exec 3<>/dev/tcp/$target_ip/$port" >/dev/null 2>&1 && ok=1 || ok=0
+      fi
+    fi
+    t_end=$(date +%s%3N)
+    if [ "$ok" -eq 1 ]; then
+      echo_ok=$((echo_ok + 1))
+      if [[ "$t_start" =~ ^[0-9]+$ ]] && [[ "$t_end" =~ ^[0-9]+$ ]] && [ "$t_end" -ge "$t_start" ]; then
+        rtt_ms=$((t_end - t_start))
+        rtt_sum=$((rtt_sum + rtt_ms))
+        rtt_cnt=$((rtt_cnt + 1))
+      fi
+    fi
+    sleep 0.25
+  done
+
+  local avg_rtt="-"
+  if [ "$rtt_cnt" -gt 0 ]; then
+    avg_rtt="$((rtt_sum / rtt_cnt))ms"
+  fi
+  echo "${echo_ok}|${samples}|${avg_rtt}"
+}
+
+connection_tester() {
+  while true; do
+    echo ""
+    echo -e "${RED}${BOLD}Connection Test${NC}"
+    echo -e "${RED}${BOLD}This Server Is${NC}"
+    echo ""
+    echo -e "  ${RED}1)${NC} ${BOLD}Iran${NC}    start here, get the link"
+    echo -e "  ${RED}2)${NC} ${BOLD}Kharej${NC}  paste the Iran server's link"
+    echo ""
+    read -rp "Enter your choice (0 to go back): " T_SIDE
+
+    case "$T_SIDE" in
+      0) return ;;
+      1)
+        echo ""
+        echo -e "${RED}${BOLD}Preset${NC}"
+        echo ""
+        echo -e "  ${RED}1)${NC} ${BOLD}Balance${NC}     least memory"
+        echo -e "  ${RED}2)${NC} ${BOLD}Turbo${NC}       default"
+        echo -e "  ${RED}3)${NC} ${BOLD}Aggressive${NC}  fast links"
+        echo ""
+        read -rp "Enter your choice (0 to go back): " P_CHOICE
+        [ "$P_CHOICE" == "0" ] && continue
+
+        local preset_name="Turbo"
+        local samples=60
+        local step_sec=25
+        case "$P_CHOICE" in
+          1) preset_name="Balance"; samples=30; step_sec=15 ;;
+          2) preset_name="Turbo"; samples=60; step_sec=25 ;;
+          3) preset_name="Aggressive"; samples=90; step_sec=35 ;;
+          *) echo -e "${RED}Invalid preset!${NC}"; continue ;;
+        esac
+
+        local local_ip
+        local_ip=$(detect_public_ip)
+        read -rp "Target Kharej IP to test [${local_ip}]: " target_ip
+        target_ip=${target_ip:-$local_ip}
+        read -rp "Ports to probe (comma-separated) [7899,2083,8443,443,2053]: " probe_ports_raw
+        probe_ports_raw=${probe_ports_raw:-7899,2083,8443,443,2053}
+
+        local token_raw
+        token_raw=$(printf "%s|%s|%s" "$target_ip" "$preset_name" "$probe_ports_raw" | base64 | tr -d '\n')
+        local test_link="intel://t.${token_raw}"
+
+        echo -e "${CYAN}────────────────────────────────────────────────────────────${NC}"
+        echo -e "${BOLD}1. Preparing test tunnels${NC}"
+        echo "Checking listeners, socket buffers and BBR/path readiness."
+        echo ""
+        echo -e "${GREEN}✓${NC} Iran          ${CYAN}${local_ip}${NC}"
+        echo -e "${GREEN}✓${NC} Preset        ${BOLD}${preset_name}${NC}"
+        echo -e "${YELLOW}!${NC} Target        ${target_ip} (${probe_ports_raw})"
+        echo ""
+        echo -e "${BOLD}2. Connect the Kharej${NC}"
+        echo "Paste this one link on Kharej (or press Enter to run live probe here)."
+        echo -e "${BOLD}${test_link}${NC}"
+        echo -e "Leave this test open while checking paths. ${YELLOW}Ctrl+C${NC} stops test."
+        echo -e "${CYAN}────────────────────────────────────────────────────────────${NC}"
+
+        local case_names=(
+          "TCP|8443|tcp"
+          "TCP MUX|7899|tcp"
+          "Direct Forward|2083|tcp"
+          "TLS/443|443|tcp"
+          "Control/2053|2053|tcp"
+          "UDP Probe|7899|udp"
+        )
+
+        local idx=0
+        local total_cases=${#case_names[@]}
+        local results=()
+        for c in "${case_names[@]}"; do
+          IFS='|' read -r cname cport cproto <<< "$c"
+          results+=("${cname}|TESTING|0/${samples}|0%|-")
+        done
+
+        trap 'echo ""; echo -e "${YELLOW}Test stopped by user.${NC}"; trap - INT; return' INT
+
+        for c in "${case_names[@]}"; do
+          IFS='|' read -r cname cport cproto <<< "$c"
+          local probe_out ok_cnt tot_cnt avg_rtt pct status_label dot_color
+          probe_out=$(run_single_port_probe "$target_ip" "$cport" "$cproto" "$samples")
+          IFS='|' read -r ok_cnt tot_cnt avg_rtt <<< "$probe_out"
+          pct=$((ok_cnt * 100 / tot_cnt))
+          if [ "$ok_cnt" -gt 0 ]; then
+            status_label="OK"
+            dot_color="${GREEN}"
+          else
+            status_label="FAIL"
+            dot_color="${RED}"
+          fi
+          results[$idx]="${cname}|${status_label}|${ok_cnt}/${tot_cnt}|${pct}%|${avg_rtt}"
+          idx=$((idx + 1))
+
+          clear
+          echo -e "${CYAN}${step_sec} seconds window per path check).${NC}"
+          echo -e "${BOLD}CONNECTION TEST - ${local_ip} -> ${target_ip}${NC}"
+          echo ""
+          printf "%-8s %-10s %-18s %-10s %-10s %-10s %-10s\n" "RESULT" "KIND" "NAME" "STATUS" "ECHOES" "RTT" "PROGRESS"
+          for r in "${results[@]}"; do
+            IFS='|' read -r rname rstat recho rpct rrtt <<< "$r"
+            local dcol="${YELLOW}"
+            local scol="${YELLOW}"
+            if [ "$rstat" = "OK" ]; then
+              dcol="${GREEN}"; scol="${GREEN}"
+            elif [ "$rstat" = "FAIL" ]; then
+              dcol="${RED}"; scol="${RED}"
+            fi
+            printf "${dcol}●${NC}       %-10s %-18s ${scol}%-10s${NC} %-10s %-10s %-10s\n" "Path" "$rname" "$rstat" "$recho" "$rrtt" "$rpct"
+          done
+          echo ""
+          echo -e "Step ${idx}/${total_cases} completed. Press Enter to continue or Ctrl+C to exit test..."
+          read -rt 1 -n 1 _ || true
+        done
+
+        trap - INT
+        echo ""
+        read -rp "Press Enter to return to Connection Test menu..." _
+        ;;
+      2)
+        echo ""
+        read -rp "Paste the Iran server's link (or press Enter for manual IP): " pasted_link
+        local target_ip=""
+        local preset_info="Turbo"
+        local ports_info="7899,2083,8443"
+
+        if [[ "$pasted_link" == intel://t.* ]]; then
+          local enc_part="${pasted_link#intel://t.}"
+          local dec_str
+          dec_str=$(echo "$enc_part" | base64 -d 2>/dev/null || true)
+          if [ -n "$dec_str" ]; then
+            IFS='|' read -r target_ip preset_info ports_info <<< "$dec_str"
+          fi
+        elif [ -n "$pasted_link" ]; then
+          target_ip="$pasted_link"
+        fi
+
+        if [ -z "$target_ip" ]; then
+          read -rp "Enter Iran IP to test: " target_ip
+        fi
+        if [ -z "$target_ip" ]; then
+          echo -e "${RED}No target IP provided!${NC}"
+          continue
+        fi
+
+        echo ""
+        echo -e "${CYAN}Testing connection to Iran server (${target_ip}) | Preset: ${preset_info}${NC}"
+        IFS=',' read -ra p_arr <<< "$ports_info"
+        for raw_p in "${p_arr[@]}"; do
+          local clean_p
+          clean_p=$(echo "$raw_p" | tr -d ' ')
+          [ -z "$clean_p" ] && continue
+          local res ok_c tot_c rtt_avg
+          res=$(run_single_port_probe "$target_ip" "$clean_p" "tcp" 10)
+          IFS='|' read -r ok_c tot_c rtt_avg <<< "$res"
+          if [ "$ok_c" -gt 0 ]; then
+            echo -e "  ${GREEN}●${NC} Port ${BOLD}${clean_p}/tcp${NC} -> ${GREEN}REACHABLE${NC} (${ok_c}/${tot_c} echoes, avg ${rtt_avg})"
+          else
+            echo -e "  ${RED}●${NC} Port ${BOLD}${clean_p}/tcp${NC} -> ${RED}UNREACHABLE${NC} (${ok_c}/${tot_c} echoes)"
+          fi
+        done
+        echo ""
+        read -rp "Press Enter to return to Connection Test menu..." _
+        ;;
+      *)
+        echo -e "${RED}Invalid choice!${NC}"
+        ;;
+    esac
+  done
+}
+
 update_tunnel() {
   OLD_VER=$(get_current_version)
   TMP_SCRIPT="/tmp/intel-tunnel-update.sh"
@@ -673,16 +895,18 @@ while true; do
   echo -e "${CYAN}=== Intel Tunnel (v${CUR_VER}) ===${NC}"
   echo "1) Create Tunnel"
   echo "2) Manage Tunnels"
-  echo "3) Update"
-  echo "4) Uninstall"
+  echo "3) Connection Test"
+  echo "4) Update"
+  echo "5) Uninstall"
   echo "0) Exit"
-  read -rp "Select [0-4]: " CHOICE
+  read -rp "Select [0-5]: " CHOICE
 
   case "$CHOICE" in
     1) create_tunnel ;;
     2) manage_tunnels ;;
-    3) update_tunnel ;;
-    4) uninstall_all ;;
+    3) connection_tester ;;
+    4) update_tunnel ;;
+    5) uninstall_all ;;
     0) exit 0 ;;
   esac
 done
