@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.4.0"
+SCRIPT_VERSION="2.5.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -468,8 +468,7 @@ create_tunnel() {
     TUNNEL_PASS=${TUNNEL_PASS:-MySuperSecretKey2026!}
   elif [ "$LOC_CHOICE" == "2" ]; then
     MODE="kharej"
-    read -rp "Allowed Iran IP [0.0.0.0 = All]: " REMOTE_IP
-    REMOTE_IP=${REMOTE_IP:-0.0.0.0}
+    REMOTE_IP="0.0.0.0"
     read -rp "Tunnel Port [8443]: " TUNNEL_PORT
     TUNNEL_PORT=${TUNNEL_PORT:-8443}
     read -rp "PasarGuard Node Ports (e.g. 2053,443): " FORWARD_PORTS
