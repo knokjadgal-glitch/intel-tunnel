@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.3.0"
+SCRIPT_VERSION="2.4.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -53,7 +53,6 @@ write_and_build_go() {
 package main
 
 import (
-	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -71,7 +70,7 @@ import (
 )
 
 const (
-	chunkSize    = 256 * 1024
+	chunkSize    = 64 * 1024
 	socketBuf    = 16 * 1024 * 1024
 	maxFrameSize = 32 * 1024 * 1024
 )
@@ -116,7 +115,7 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 	if err != nil {
 		log.Fatalf("Listen error: %v", err)
 	}
-	log.Printf("[KHAREJ] Turbo Engine listening on 0.0.0.0:%s", tport)
+	log.Printf("[KHAREJ] Low-Latency Engine listening on 0.0.0.0:%s", tport)
 
 	for {
 		conn, err := ln.Accept()
@@ -138,10 +137,7 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	defer tunnelConn.Close()
 
-	br := bufio.NewReaderSize(tunnelConn, 512*1024)
-	bw := bufio.NewWriterSize(tunnelConn, 512*1024)
-
-	firstPayload, err := readEncryptedFrame(br, key)
+	firstPayload, err := readEncryptedFrame(tunnelConn, key)
 	if err != nil || len(firstPayload) < 2 {
 		return
 	}
@@ -167,13 +163,12 @@ func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	go func() {
 		defer wg.Done()
 		defer localConn.Close()
-		decryptStream(localConn, br, key)
+		decryptStream(localConn, tunnelConn, key)
 	}()
 	go func() {
 		defer wg.Done()
-		defer bw.Flush()
 		defer tunnelConn.Close()
-		encryptStream(bw, localConn, key)
+		encryptStream(tunnelConn, localConn, key)
 	}()
 	wg.Wait()
 }
@@ -227,13 +222,7 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	defer tunnelConn.Close()
 	tuneTCP(tunnelConn)
 
-	bw := bufio.NewWriterSize(tunnelConn, 512*1024)
-	br := bufio.NewReaderSize(tunnelConn, 512*1024)
-
-	if err := writeEncryptedFrame(bw, portHeader, key); err != nil {
-		return
-	}
-	if err := bw.Flush(); err != nil {
+	if err := writeEncryptedFrame(tunnelConn, portHeader, key); err != nil {
 		return
 	}
 
@@ -241,14 +230,13 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		defer bw.Flush()
 		defer tunnelConn.Close()
-		encryptStream(bw, userConn, key)
+		encryptStream(tunnelConn, userConn, key)
 	}()
 	go func() {
 		defer wg.Done()
 		defer userConn.Close()
-		decryptStream(userConn, br, key)
+		decryptStream(userConn, tunnelConn, key)
 	}()
 	wg.Wait()
 }
@@ -315,7 +303,7 @@ func readEncryptedFrame(src io.Reader, key []byte) ([]byte, error) {
 	return gcm.Open(nil, packet[:ns], packet[ns:], nil)
 }
 
-func encryptStream(dst *bufio.Writer, src io.Reader, key []byte) {
+func encryptStream(dst io.Writer, src io.Reader, key []byte) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
 	ns := gcm.NonceSize()
@@ -344,23 +332,14 @@ func encryptStream(dst *bufio.Writer, src io.Reader, key []byte) {
 			if _, wErr := dst.Write(outBuf[:4+totalCipherLen]); wErr != nil {
 				return
 			}
-			if src.Read == nil {
-				break
-			}
-			if len(outBuf[:4+totalCipherLen]) >= 64*1024 || err != nil {
-				if fErr := dst.Flush(); fErr != nil {
-					return
-				}
-			}
 		}
 		if err != nil {
-			_ = dst.Flush()
 			return
 		}
 	}
 }
 
-func decryptStream(dst io.Writer, src *bufio.Reader, key []byte) {
+func decryptStream(dst io.Writer, src io.Reader, key []byte) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
 	ns := gcm.NonceSize()
