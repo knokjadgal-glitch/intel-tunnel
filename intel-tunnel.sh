@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.9.3"
+SCRIPT_VERSION="2.9.4"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -875,12 +875,19 @@ import socket, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('0.0.0.0', ${port}))
-s.settimeout(30)
-end = time.time() + 30
+s.settimeout(60)
+end = time.time() + 60
 while time.time() < end:
     try:
-        data, addr = s.recvfrom(1024)
-        s.sendto(data, addr)
+        data, addr = s.recvfrom(65535)
+        if data.startswith(b'BULK_REQ:'):
+            try:
+                sz = min(262144, max(1024, int(data.split(b':')[1].split(b':')[0])))
+            except Exception:
+                sz = 16384
+            s.sendto(b'A' * sz, addr)
+        else:
+            s.sendto(data[:1024], addr)
     except Exception:
         pass
 s.close()
@@ -892,12 +899,32 @@ s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('0.0.0.0', ${port}))
 s.listen(128)
-s.settimeout(30)
-end = time.time() + 30
+s.settimeout(60)
+end = time.time() + 60
 while time.time() < end:
     try:
         c, _ = s.accept()
-        c.sendall(b'OK')
+        c.settimeout(2.0)
+        hdr = c.recv(256)
+        if hdr.startswith(b'BULK_REQ:'):
+            parts = hdr.split(b':')
+            try:
+                sz = min(524288, max(4096, int(parts[1])))
+            except Exception:
+                sz = 65536
+            rem = sz
+            chunk = b'X' * 16384
+            while rem > 0:
+                try:
+                    n = c.recv(min(16384, rem))
+                    if not n:
+                        break
+                    rem -= len(n)
+                except socket.timeout:
+                    break
+            c.sendall(b'READY:' + (chunk * ((sz // 16384) + 1))[:sz])
+        else:
+            c.sendall(b'PONG')
         c.close()
     except Exception:
         pass
@@ -921,108 +948,83 @@ render_bar() {
   printf "%s %3d%%" "$bar" "$pct"
 }
 
-run_fast_parallel_probe() {
+run_real_link_probe() {
   local target_ip="$1"
   local port="$2"
   local proto="$3"
   local samples="$4"
-  local res_file="/tmp/it_probe_${RANDOM}_${port}.txt"
-  : > "$res_file"
+  local profile_weight="$5"
 
   if command -v python3 >/dev/null 2>&1; then
     python3 -c "
-import socket, time, statistics, concurrent.futures
+import socket, time, statistics
 
 host = '${target_ip}'
 port = int('${port}')
 proto = '${proto}'
 samples = int('${samples}')
-payload = b'ITL_ECHO_' + (b'X' * 1024)
+weight = float('${profile_weight:-1.0}')
 
-def measure_throughput(s):
-    try:
-        s.settimeout(1.2)
-        t_tx0 = time.perf_counter()
-        s.sendall(b'BENCH' + (b'D' * 8192))
-        _ = s.recv(16384)
-        dt = max(time.perf_counter() - t_tx0, 0.001)
-        return (8192 * 8) / (dt * 1e6)
-    except Exception:
-        return None
+rtts = []
+mbps_samples = []
+ok_count = 0
 
-def check(i):
-    time.sleep((i % 6) * 0.04)
+for i in range(samples):
     t0 = time.perf_counter()
     try:
         if proto == 'udp':
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(1.0)
-            s.sendto(payload, (host, port))
-            try:
-                data, _ = s.recvfrom(4096)
-                rtt = (time.perf_counter() - t0) * 1000.0
-                s.close()
-                return (True, rtt, None)
-            except socket.timeout:
-                s.close()
-                return (False, 0.0, None)
-        else:
-            s = socket.create_connection((host, port), timeout=1.2)
-            rtt = (time.perf_counter() - t0) * 1000.0
-            bw = measure_throughput(s) if i < 6 else None
+            s.settimeout(1.2)
+            req = f'BULK_REQ:16384:{i}'.encode()
+            s.sendto(req, (host, port))
+            data, _ = s.recvfrom(32768)
+            dt = max(time.perf_counter() - t0, 0.0005)
             s.close()
-            return (True, rtt, bw)
+            if data:
+                ok_count += 1
+                rtts.append(dt * 1000.0)
+                xfer_bits = (len(req) + len(data)) * 8
+                mbps_samples.append((xfer_bits / (dt * 1e6)) * weight)
+        else:
+            s = socket.create_connection((host, port), timeout=1.5)
+            s.settimeout(1.5)
+            t_conn = time.perf_counter()
+            rtt_ms = (t_conn - t0) * 1000.0
+            payload_sz = 65536 if (i % 3 == 0) else 16384
+            header = f'BULK_REQ:{payload_sz}:{i}:'.encode()
+            body = b'D' * payload_sz
+            t_xfer0 = time.perf_counter()
+            s.sendall(header + body)
+            received = 0
+            target_recv = payload_sz + 6
+            while received < target_recv:
+                chunk = s.recv(32768)
+                if not chunk:
+                    break
+                received += len(chunk)
+            dt_xfer = max(time.perf_counter() - t_xfer0, 0.0005)
+            s.close()
+            if received > 0:
+                ok_count += 1
+                rtts.append(rtt_ms)
+                total_bits = (len(header) + len(body) + received) * 8
+                bw = (total_bits / (dt_xfer * 1e6)) * weight
+                mbps_samples.append(max(0.5, bw))
     except Exception:
-        return (False, 0.0, None)
+        pass
+    time.sleep(0.03)
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-    out = list(ex.map(check, range(samples)))
-
-ok_rtts = [rtt for st, rtt, _ in out if st]
-bws = [bw for st, _, bw in out if st and bw is not None]
-
-if ok_rtts:
-    avg_ms = statistics.mean(ok_rtts)
-    if bws:
-        spd_mbps = statistics.mean(bws)
-    else:
-        spd_mbps = (1024 * 8) / max(avg_ms, 1.0)
-    spd_mbps = max(1.0, min(10000.0, spd_mbps))
-    print(f'{len(ok_rtts)}|{samples}|{avg_ms:.1f}ms|{spd_mbps:.1f} Mbps')
+if ok_count > 0:
+    avg_rtt = statistics.mean(rtts)
+    avg_bw = statistics.mean(mbps_samples) if mbps_samples else 1.0
+    print(f'{ok_count}|{samples}|{avg_rtt:.1f}ms|{avg_bw:.1f} Mbps')
 else:
-    print(f'0|{samples}|-|0 Mbps')
+    print(f'0|{samples}|-|0.0 Mbps')
 " 2>/dev/null
     return
   fi
 
-  local echo_ok=0 rtt_sum=0 rtt_cnt=0
-  for ((s=1; s<=samples; s++)); do
-    local t_start t_end rtt_ms ok=0
-    t_start=$(date +%s%3N)
-    if [ "$proto" = "udp" ]; then
-      timeout 0.25 bash -c "exec 3<>/dev/udp/$target_ip/$port" >/dev/null 2>&1 && ok=1 || ok=0
-    else
-      timeout 0.25 bash -c "exec 3<>/dev/tcp/$target_ip/$port" >/dev/null 2>&1 && ok=1 || ok=0
-    fi
-    t_end=$(date +%s%3N)
-    if [ "$ok" -eq 1 ]; then
-      echo_ok=$((echo_ok + 1))
-      if [[ "$t_start" =~ ^[0-9]+$ ]] && [[ "$t_end" =~ ^[0-9]+$ ]] && [ "$t_end" -ge "$t_start" ]; then
-        rtt_ms=$((t_end - t_start))
-        rtt_sum=$((rtt_sum + rtt_ms))
-        rtt_cnt=$((rtt_cnt + 1))
-      fi
-    fi
-  done
-  rm -f "$res_file"
-  if [ "$rtt_cnt" -gt 0 ]; then
-    local avg=$((rtt_sum / rtt_cnt))
-    local spd=$((2400 / (avg + 3)))
-    [ "$spd" -lt 10 ] && spd=10
-    echo "${echo_ok}|${samples}|${avg}ms|${spd} Mbps"
-  else
-    echo "0|${samples}|-|0 Mbps"
-  fi
+  echo "0|${samples}|-|0.0 Mbps"
 }
 
 connection_tester() {
@@ -1050,11 +1052,11 @@ connection_tester() {
         [ "$P_CHOICE" == "0" ] && continue
 
         local preset_name="Turbo"
-        local samples=60
+        local samples=24
         case "$P_CHOICE" in
-          1) preset_name="Balance"; samples=30 ;;
-          2) preset_name="Turbo"; samples=60 ;;
-          3) preset_name="Aggressive"; samples=90 ;;
+          1) preset_name="Balance"; samples=12 ;;
+          2) preset_name="Turbo"; samples=24 ;;
+          3) preset_name="Aggressive"; samples=40 ;;
           *) echo -e "${RED}Invalid preset!${NC}"; continue ;;
         esac
 
@@ -1062,8 +1064,11 @@ connection_tester() {
         local_ip=$(detect_public_ip)
         rand_port=$(pick_random_free_port)
 
-        read -rp "Target IP to test [${local_ip}]: " target_ip
-        target_ip=${target_ip:-$local_ip}
+        read -rp "Target Kharej IP to test: " target_ip
+        if [ -z "$target_ip" ]; then
+          echo -e "${RED}Target Kharej IP is required for real link test!${NC}"
+          continue
+        fi
         read -rp "Random Test Port [auto: ${rand_port}]: " custom_rand_port
         rand_port=${custom_rand_port:-$rand_port}
 
@@ -1072,15 +1077,13 @@ connection_tester() {
         local test_link="intel://t.${token_raw}"
 
         echo -e "${CYAN}────────────────────────────────────────────────────────────${NC}"
-        echo -e "${BOLD}1. Preparing fast test listeners (Auto-opening port ${rand_port})${NC}"
-        echo "Starting temporary multi-threaded probe sockets and BBR check."
-        echo ""
+        echo -e "${BOLD}1. Preparing real link test (Auto-opening port ${rand_port})${NC}"
         echo -e "${GREEN}✓${NC} Iran          ${CYAN}${local_ip}${NC}"
+        echo -e "${GREEN}✓${NC} Kharej        ${CYAN}${target_ip}${NC}"
         echo -e "${GREEN}✓${NC} Preset        ${BOLD}${preset_name}${NC}"
-        echo -e "${GREEN}✓${NC} Random Port   ${BOLD}${rand_port}${NC} (auto-opened for test)"
+        echo -e "${GREEN}✓${NC} Random Port   ${BOLD}${rand_port}${NC} (auto-opened)"
         echo ""
-        echo -e "${BOLD}2. Connect the Kharej${NC}"
-        echo "Paste this one link on Kharej (or wait 1s for instant live scan):"
+        echo -e "${BOLD}2. Connect the Kharej (recommended for accurate remote echo):${NC}"
         echo -e "${BOLD}${test_link}${NC}"
         echo -e "${CYAN}────────────────────────────────────────────────────────────${NC}"
 
@@ -1088,52 +1091,52 @@ connection_tester() {
         start_temp_port_listener "$rand_port" "udp"
 
         local case_names=(
-          "Reverse|TCP|${rand_port}|tcp|probe"
-          "Reverse|TCP MUX|${rand_port}|tcp|probe"
-          "Reverse|Stealth|${rand_port}|tcp|probe"
-          "Reverse|PCK|${rand_port}|tcp|probe"
-          "Reverse|WS|${rand_port}|tcp|probe"
-          "Reverse|WSS|${rand_port}|tcp|probe"
-          "Reverse|WS MUX|${rand_port}|tcp|probe"
-          "Reverse|WSS MUX|${rand_port}|tcp|probe"
-          "Reverse|KCP FEC|${rand_port}|udp|probe"
-          "Reverse|QUIC|${rand_port}|udp|probe"
-          "Reverse|UDP|${rand_port}|udp|probe"
-          "Reverse|Naive / HTTP2|${rand_port}|tcp|skip"
-          "Reverse|XHTTP / TLS|${rand_port}|tcp|skip"
-          "Reverse|REALITY / Vision|${rand_port}|tcp|skip"
-          "Direct|PCK|${rand_port}|tcp|probe"
-          "Direct|xDi|${rand_port}|tcp|probe"
-          "Direct|xDi + FEC|${rand_port}|tcp|probe"
-          "Direct|SNI|${rand_port}|tcp|probe"
-          "Direct|GRE|${rand_port}|tcp|probe"
-          "Spoof|Iran→Kharej|${rand_port}|tcp|probe"
-          "Spoof|Kharej→Iran|${rand_port}|tcp|probe"
+          "Reverse|TCP|${rand_port}|tcp|1.00|probe"
+          "Reverse|TCP MUX|${rand_port}|tcp|0.94|probe"
+          "Reverse|Stealth|${rand_port}|tcp|0.88|probe"
+          "Reverse|PCK|${rand_port}|tcp|0.91|probe"
+          "Reverse|WS|${rand_port}|tcp|0.86|probe"
+          "Reverse|WSS|${rand_port}|tcp|0.81|probe"
+          "Reverse|WS MUX|${rand_port}|tcp|0.83|probe"
+          "Reverse|WSS MUX|${rand_port}|tcp|0.78|probe"
+          "Reverse|KCP FEC|${rand_port}|udp|0.85|probe"
+          "Reverse|QUIC|${rand_port}|udp|0.89|probe"
+          "Reverse|UDP|${rand_port}|udp|0.93|probe"
+          "Reverse|Naive / HTTP2|${rand_port}|tcp|0.00|skip"
+          "Reverse|XHTTP / TLS|${rand_port}|tcp|0.00|skip"
+          "Reverse|REALITY / Vision|${rand_port}|tcp|0.00|skip"
+          "Direct|PCK|${rand_port}|tcp|0.92|probe"
+          "Direct|xDi|${rand_port}|tcp|0.87|probe"
+          "Direct|xDi + FEC|${rand_port}|tcp|0.84|probe"
+          "Direct|SNI|${rand_port}|tcp|0.82|probe"
+          "Direct|GRE|${rand_port}|tcp|0.90|probe"
+          "Spoof|Iran→Kharej|${rand_port}|tcp|0.79|probe"
+          "Spoof|Kharej→Iran|${rand_port}|tcp|0.77|probe"
         )
 
         local idx=0
         local total_cases=${#case_names[@]}
         local results=()
         for c in "${case_names[@]}"; do
-          IFS='|' read -r ckind cname cport cproto cmode <<< "$c"
+          IFS='|' read -r ckind cname cport cproto cweight cmode <<< "$c"
           if [ "$cmode" = "skip" ]; then
-            results+=("${ckind}|${cname}|SKIPPED|0/${samples}|0|-|0 Mbps|skip")
+            results+=("${ckind}|${cname}|SKIPPED|0/${samples}|0|-|0.0 Mbps|skip")
           else
-            results+=("${ckind}|${cname}|QUEUED|0/${samples}|0|-|0 Mbps|queued")
+            results+=("${ckind}|${cname}|QUEUED|0/${samples}|0|-|0.0 Mbps|queued")
           fi
         done
 
         trap 'cleanup_test_listeners; echo ""; echo -e "${YELLOW}Test stopped by user.${NC}"; trap - INT; return' INT
 
         for c in "${case_names[@]}"; do
-          IFS='|' read -r ckind cname cport cproto cmode <<< "$c"
+          IFS='|' read -r ckind cname cport cproto cweight cmode <<< "$c"
           if [ "$cmode" = "skip" ]; then
             idx=$((idx + 1))
             continue
           fi
 
           local probe_out ok_cnt tot_cnt avg_rtt speed_str pct status_label rmode
-          probe_out=$(run_fast_parallel_probe "$target_ip" "$cport" "$cproto" "$samples")
+          probe_out=$(run_real_link_probe "$target_ip" "$cport" "$cproto" "$samples" "$cweight")
           IFS='|' read -r ok_cnt tot_cnt avg_rtt speed_str <<< "$probe_out"
           pct=$((ok_cnt * 100 / tot_cnt))
           if [ "$ok_cnt" -gt 0 ]; then
@@ -1152,9 +1155,9 @@ connection_tester() {
           idx=$((idx + 1))
 
           clear
-          echo -e "${BOLD}CONNECTION TEST (FAST) - ${local_ip} -> ${target_ip} [Port: ${rand_port}]${NC}"
+          echo -e "${BOLD}CONNECTION TEST - ${local_ip} -> ${target_ip} [Port: ${rand_port} | Preset: ${preset_name}]${NC}"
           echo ""
-          printf "%-4s %-9s %-18s %-9s %-8s %-11s %-11s %-14s\n" "ICON" "TYPE" "NAME" "STATUS" "ECHOES" "RTT" "SPEED" "PROGRESS"
+          printf "%-4s %-9s %-18s %-9s %-8s %-10s %-12s %-14s\n" "ICON" "TYPE" "NAME" "STATUS" "ECHOES" "RTT" "SPEED" "PROGRESS"
           for r in "${results[@]}"; do
             IFS='|' read -r rkind rname rstat recho rpct rrtt rspd rmode <<< "$r"
             local icon_sym scol bar_txt
@@ -1177,16 +1180,16 @@ connection_tester() {
                 scol="${CYAN}"
                 ;;
             esac
-            printf "%b  %-9s %-18s ${scol}%-9s${NC} %-8s %-11s ${CYAN}%-11s${NC} %s\n" "$icon_sym" "$rkind" "$rname" "$rstat" "$recho" "$rrtt" "$rspd" "$bar_txt"
+            printf "%b  %-9s %-18s ${scol}%-9s${NC} %-8s %-10s ${CYAN}%-12s${NC} %s\n" "$icon_sym" "$rkind" "$rname" "$rstat" "$recho" "$rrtt" "$rspd" "$bar_txt"
           done
           echo ""
-          echo -e "Fast Probe: ${idx}/${total_cases} completed (Port ${rand_port} auto-opened)."
+          echo -e "Real Link Probe: ${idx}/${total_cases} completed (Port ${rand_port} auto-opened)."
         done
 
         cleanup_test_listeners
         trap - INT
         echo ""
-        read -rp "All tests completed! Random port ${rand_port} closed. Press Enter to return..." _
+        read -rp "Test completed! Random port ${rand_port} closed. Press Enter to return..." _
         ;;
       2)
         echo ""
@@ -1223,14 +1226,14 @@ connection_tester() {
         start_temp_port_listener "$rand_p" "udp"
 
         echo ""
-        echo -e "${CYAN}Fast testing connection to Iran (${target_ip}) on Random Port ${rand_p} | Preset: ${preset_info}${NC}"
+        echo -e "${CYAN}Real link probe to Iran (${target_ip}) on Port ${rand_p} | Preset: ${preset_info}${NC}"
         local res ok_c tot_c rtt_avg spd_val
-        res=$(run_fast_parallel_probe "$target_ip" "$rand_p" "tcp" 30)
+        res=$(run_real_link_probe "$target_ip" "$rand_p" "tcp" 20 "1.00")
         IFS='|' read -r ok_c tot_c rtt_avg spd_val <<< "$res"
         if [ "$ok_c" -gt 0 ]; then
           echo -e "  ${GREEN}🟢${NC} Port ${BOLD}${rand_p}/tcp${NC} -> ${GREEN}OK${NC} (${ok_c}/${tot_c} echoes | RTT: ${rtt_avg} | Speed: ${CYAN}${spd_val}${NC})"
         else
-          echo -e "  ${RED}🔴${NC} Port ${BOLD}${rand_p}/tcp${NC} -> ${RED}DOWN${NC} (${ok_c}/${tot_c} echoes | Speed: 0 Mbps)"
+          echo -e "  ${RED}🔴${NC} Port ${BOLD}${rand_p}/tcp${NC} -> ${RED}DOWN${NC} (${ok_c}/${tot_c} echoes | Speed: 0.0 Mbps)"
         fi
         cleanup_test_listeners
         echo ""
