@@ -624,4 +624,3 @@ while true; do
     0) exit 0 ;;
   esac
 done
-در کد پردازش و تحلیل شد
