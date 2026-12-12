@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -53,6 +53,7 @@ write_and_build_go() {
 package main
 
 import (
+	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -63,9 +64,16 @@ import (
 	"io"
 	"log"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	chunkSize    = 128 * 1024
+	socketBuf    = 8 * 1024 * 1024
+	maxFrameSize = 16 * 1024 * 1024
 )
 
 func deriveKey(secret string) []byte {
@@ -77,13 +85,15 @@ func tuneTCP(conn net.Conn) {
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		tcp.SetNoDelay(true)
 		tcp.SetKeepAlive(true)
-		tcp.SetKeepAlivePeriod(15 * time.Second)
-		tcp.SetReadBuffer(4 * 1024 * 1024)
-		tcp.SetWriteBuffer(4 * 1024 * 1024)
+		tcp.SetKeepAlivePeriod(10 * time.Second)
+		tcp.SetReadBuffer(socketBuf)
+		tcp.SetWriteBuffer(socketBuf)
 	}
 }
 
 func main() {
+	runtime.GOMAXPROCS(runtime.NumCPU())
+
 	mode := flag.String("mode", "iran", "Mode: iran or kharej")
 	tunnelPort := flag.String("tport", "8443", "Tunnel port")
 	remoteIP := flag.String("rip", "", "Remote server IP")
@@ -106,7 +116,7 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 	if err != nil {
 		log.Fatalf("Listen error: %v", err)
 	}
-	log.Printf("[KHAREJ] Listening on 0.0.0.0:%s", tport)
+	log.Printf("[KHAREJ] High-Speed Engine listening on 0.0.0.0:%s", tport)
 
 	for {
 		conn, err := ln.Accept()
@@ -128,14 +138,16 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	defer tunnelConn.Close()
 
-	firstPayload, err := readEncryptedFrame(tunnelConn, key)
+	br := bufio.NewReaderSize(tunnelConn, 256*1024)
+	firstPayload, err := readEncryptedFrame(br, key)
 	if err != nil || len(firstPayload) < 2 {
 		return
 	}
 	targetPort := binary.BigEndian.Uint16(firstPayload[:2])
 	targetAddr := fmt.Sprintf("127.0.0.1:%d", targetPort)
 
-	localConn, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+	dialer := net.Dialer{Timeout: 3 * time.Second, KeepAlive: 10 * time.Second}
+	localConn, err := dialer.Dial("tcp", targetAddr)
 	if err != nil {
 		return
 	}
@@ -153,7 +165,7 @@ func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	go func() {
 		defer wg.Done()
 		defer localConn.Close()
-		decryptStream(localConn, tunnelConn, key)
+		decryptStream(localConn, br, key)
 	}()
 	go func() {
 		defer wg.Done()
@@ -204,7 +216,7 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	portHeader := make([]byte, 2)
 	binary.BigEndian.PutUint16(portHeader, portNum)
 
-	dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
+	dialer := net.Dialer{Timeout: 3 * time.Second, KeepAlive: 10 * time.Second}
 	tunnelConn, err := dialer.Dial("tcp", remoteAddr)
 	if err != nil {
 		return
@@ -216,6 +228,7 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 		return
 	}
 
+	br := bufio.NewReaderSize(tunnelConn, 256*1024)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -226,14 +239,21 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	go func() {
 		defer wg.Done()
 		defer userConn.Close()
-		decryptStream(userConn, tunnelConn, key)
+		decryptStream(userConn, br, key)
 	}()
 	wg.Wait()
 }
 
-var bufPool = sync.Pool{
+var readPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 64*1024)
+		b := make([]byte, chunkSize)
+		return &b
+	},
+}
+
+var writePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 4+12+chunkSize+32)
 		return &b
 	},
 }
@@ -272,7 +292,7 @@ func readEncryptedFrame(src io.Reader, key []byte) ([]byte, error) {
 		return nil, err
 	}
 	frameLen := binary.BigEndian.Uint32(lenBuf)
-	if frameLen > 10*1024*1024 {
+	if frameLen > maxFrameSize {
 		return nil, fmt.Errorf("frame too large")
 	}
 	packet := make([]byte, frameLen)
@@ -289,22 +309,30 @@ func readEncryptedFrame(src io.Reader, key []byte) ([]byte, error) {
 func encryptStream(dst io.Writer, src io.Reader, key []byte) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
-	bufPtr := bufPool.Get().(*[]byte)
-	defer bufPool.Put(bufPtr)
-	buf := *bufPtr
-	nonce := make([]byte, gcm.NonceSize())
-	lenBuf := make([]byte, 4)
+	ns := gcm.NonceSize()
+
+	rPtr := readPool.Get().(*[]byte)
+	defer readPool.Put(rPtr)
+	buf := *rPtr
+
+	wPtr := writePool.Get().(*[]byte)
+	defer writePool.Put(wPtr)
+	outBuf := *wPtr
+
+	var nonceCounter uint64
+	if _, err := io.ReadFull(rand.Reader, outBuf[4:4+ns]); err != nil {
+		return
+	}
 
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			io.ReadFull(rand.Reader, nonce)
-			ciphertext := gcm.Seal(nonce, nonce, buf[:n], nil)
-			binary.BigEndian.PutUint32(lenBuf, uint32(len(ciphertext)))
-			if _, wErr := dst.Write(lenBuf); wErr != nil {
-				return
-			}
-			if _, wErr := dst.Write(ciphertext); wErr != nil {
+			nonceCounter++
+			binary.BigEndian.PutUint64(outBuf[4+ns-8:4+ns], nonceCounter)
+			sealed := gcm.Seal(outBuf[4+ns:4+ns], outBuf[4:4+ns], buf[:n], nil)
+			totalCipherLen := ns + len(sealed)
+			binary.BigEndian.PutUint32(outBuf[0:4], uint32(totalCipherLen))
+			if _, wErr := dst.Write(outBuf[:4+totalCipherLen]); wErr != nil {
 				return
 			}
 		}
@@ -317,25 +345,35 @@ func encryptStream(dst io.Writer, src io.Reader, key []byte) {
 func decryptStream(dst io.Writer, src io.Reader, key []byte) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
-	lenBuf := make([]byte, 4)
 	ns := gcm.NonceSize()
 
+	wPtr := writePool.Get().(*[]byte)
+	defer writePool.Put(wPtr)
+	inBuf := *wPtr
+
+	rPtr := readPool.Get().(*[]byte)
+	defer readPool.Put(rPtr)
+	plainBuf := *rPtr
+
+	var lenBuf [4]byte
 	for {
-		if _, err := io.ReadFull(src, lenBuf); err != nil {
+		if _, err := io.ReadFull(src, lenBuf[:]); err != nil {
 			return
 		}
-		frameLen := binary.BigEndian.Uint32(lenBuf)
-		if frameLen > 10*1024*1024 {
+		frameLen := binary.BigEndian.Uint32(lenBuf[:])
+		if frameLen > maxFrameSize || int(frameLen) < ns {
 			return
 		}
-		packet := make([]byte, frameLen)
+		var packet []byte
+		if int(frameLen) <= len(inBuf) {
+			packet = inBuf[:frameLen]
+		} else {
+			packet = make([]byte, frameLen)
+		}
 		if _, err := io.ReadFull(src, packet); err != nil {
 			return
 		}
-		if len(packet) < ns {
-			return
-		}
-		plaintext, err := gcm.Open(nil, packet[:ns], packet[ns:], nil)
+		plaintext, err := gcm.Open(plainBuf[:0], packet[:ns], packet[ns:], nil)
 		if err != nil {
 			return
 		}
@@ -349,25 +387,28 @@ EOF
   go build -ldflags="-s -w" -o "$INSTALL_DIR/intel-core" "$INSTALL_DIR/src/tunnel.go"
 }
 
-enable_bbr_silent() {
-  if [ ! -f /etc/sysctl.d/99-intel-tunnel.conf ]; then
-    cat << 'EOF' > /etc/sysctl.d/99-intel-tunnel.conf
+optimize_kernel_network() {
+  cat << 'EOF' > /etc/sysctl.d/99-intel-tunnel.conf
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
-net.ipv4.tcp_rmem=4096 87380 16777216
-net.ipv4.tcp_wmem=4096 65536 16777216
+net.core.rmem_max=33554432
+net.core.wmem_max=33554432
+net.core.rmem_default=1048576
+net.core.wmem_default=1048576
+net.ipv4.tcp_rmem=4096 1048576 33554432
+net.ipv4.tcp_wmem=4096 1048576 33554432
 net.ipv4.tcp_fastopen=3
 net.ipv4.tcp_tw_reuse=1
+net.ipv4.tcp_slow_start_after_idle=0
+net.ipv4.tcp_mtu_probing=1
 net.core.somaxconn=65535
+net.core.netdev_max_backlog=65535
 EOF
-    sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-intel-tunnel.conf >/dev/null 2>&1 || true
-  fi
+  sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-intel-tunnel.conf >/dev/null 2>&1 || true
 }
 
 ensure_core_binary() {
-  enable_bbr_silent
+  optimize_kernel_network
   if [ ! -f "$INSTALL_DIR/intel-core" ]; then
     check_go
     write_and_build_go
@@ -392,8 +433,10 @@ After=network.target
 [Service]
 ExecStart=${INSTALL_DIR}/intel-core -mode "${MODE}" -tport "${TUNNEL_PORT}" -rip "${REMOTE_IP}" -fports "${FORWARD_PORTS}" -key "${TUNNEL_PASS}"
 Restart=always
-RestartSec=2
+RestartSec=1
 LimitNOFILE=1048576
+CPUSchedulingPolicy=other
+Nice=-10
 
 [Install]
 WantedBy=multi-user.target
@@ -568,6 +611,7 @@ update_tunnel() {
   echo "$NEW_VER" > "$VERSION_FILE"
   rm -f "$TMP_SCRIPT"
 
+  optimize_kernel_network
   check_go
   write_and_build_go
 
@@ -575,7 +619,7 @@ update_tunnel() {
   for f in "${TUNNELS_DIR}"/*.conf; do
     local base
     base=$(basename "$f" .conf)
-    systemctl restart "intel-tun-${base}" 2>/dev/null || true
+    apply_tunnel_service "$base"
   done
   shopt -u nullglob
 
