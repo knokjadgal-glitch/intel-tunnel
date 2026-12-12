@@ -6,14 +6,12 @@ intel-tunnel
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
 VERSION_FILE="${INSTALL_DIR}/version.txt"
-
-DEFAULT_REPO_RAW_URL="https://raw.githubusercontent.com/knokjadgal-glitch/intel-tunnel/main/intel-tunnel.sh"
-CONFIG_FILE="${INSTALL_DIR}/tunnel.conf"
+REPO_RAW_URL="https://raw.githubusercontent.com/knokjadgal-glitch/intel-tunnel/main/intel-tunnel.sh"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -22,7 +20,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 if [ "$EUID" -ne 0 ]; then
-  echo -e "${RED}Please run this script as root (sudo bash intel-tunnel.sh)${NC}"
+  echo -e "${RED}Please run as root (sudo bash intel-tunnel.sh)${NC}"
   exit 1
 fi
 
@@ -36,19 +34,6 @@ setup_env() {
     chmod +x "$INSTALL_DIR/menu.sh"
     ln -sf "$INSTALL_DIR/menu.sh" "$BIN_ALIAS"
   fi
-  if [ ! -f "$CONFIG_FILE" ]; then
-    cat << EOF > "$CONFIG_FILE"
-REPO_RAW_URL="${DEFAULT_REPO_RAW_URL}"
-EOF
-  fi
-}
-
-load_config() {
-  if [ -f "$CONFIG_FILE" ]; then
-    # shellcheck disable=SC1090
-    source "$CONFIG_FILE"
-  fi
-  REPO_RAW_URL="${REPO_RAW_URL:-$DEFAULT_REPO_RAW_URL}"
 }
 
 get_current_version() {
@@ -61,7 +46,7 @@ get_current_version() {
 
 check_go() {
   if ! command -v go >/dev/null 2>&1; then
-    echo -e "${YELLOW}Go is not installed. Installing Go...${NC}"
+    echo -e "${YELLOW}Installing Go...${NC}"
     apt-get update -y && apt-get install -y golang-go
   fi
 }
@@ -104,11 +89,11 @@ func tuneTCP(conn net.Conn) {
 }
 
 func main() {
-	mode := flag.String("mode", "iran", "Mode: iran (bridge) or kharej (destination)")
+	mode := flag.String("mode", "iran", "Mode: iran or kharej")
 	tunnelPort := flag.String("tport", "8443", "Tunnel port")
-	remoteIP := flag.String("rip", "", "Remote server IP (Kharej IP on Iran, or Allowed Iran IP on Kharej)")
-	forwardPorts := flag.String("fports", "2053", "Comma-separated forward ports (e.g. 2053,2083,443)")
-	secret := flag.String("key", "MySuperSecretKey2026!", "Tunnel encryption password")
+	remoteIP := flag.String("rip", "", "Remote server IP")
+	forwardPorts := flag.String("fports", "2053", "Comma-separated forward ports")
+	secret := flag.String("key", "MySuperSecretKey2026!", "Tunnel password")
 	flag.Parse()
 
 	key := deriveKey(*secret)
@@ -121,13 +106,12 @@ func main() {
 	}
 }
 
-// Kharej (Destination): receives encrypted tunnel traffic + target port header, forwards to local PasarGuard node
 func runKharej(tport, allowedIranIP string, key []byte) {
 	ln, err := net.Listen("tcp", "0.0.0.0:"+tport)
 	if err != nil {
-		log.Fatalf("Kharej listen error on %s: %v", tport, err)
+		log.Fatalf("Listen error: %v", err)
 	}
-	log.Printf("[KHAREJ] Tunnel listening on 0.0.0.0:%s (Allowed Iran IP: %s)", tport, allowedIranIP)
+	log.Printf("[KHAREJ] Listening on 0.0.0.0:%s", tport)
 
 	for {
 		conn, err := ln.Accept()
@@ -149,7 +133,6 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	defer tunnelConn.Close()
 
-	// Read first encrypted frame containing target local port (2 bytes)
 	firstPayload, err := readEncryptedFrame(tunnelConn, key)
 	if err != nil || len(firstPayload) < 2 {
 		return
@@ -180,15 +163,14 @@ func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	go func() {
 		defer wg.Done()
 		defer tunnelConn.Close()
-		encryptStream(tunnelConn, localConn, key, nil)
+		encryptStream(tunnelConn, localConn, key)
 	}()
 	wg.Wait()
 }
 
-// Iran (Bridge): listens on user ports and forwards traffic to Kharej server
 func runIran(tport, kharejIP string, fports []string, key []byte) {
 	if kharejIP == "" {
-		log.Fatalf("Remote Kharej IP is required in Iran mode")
+		log.Fatalf("Kharej IP required")
 	}
 	remoteAddr := net.JoinHostPort(kharejIP, tport)
 
@@ -203,10 +185,9 @@ func runIran(tport, kharejIP string, fports []string, key []byte) {
 			defer wg.Done()
 			ln, err := net.Listen("tcp", "0.0.0.0:"+localPort)
 			if err != nil {
-				log.Printf("[IRAN] Failed to listen on port %s: %v", localPort, err)
+				log.Printf("[IRAN] Port %s error: %v", localPort, err)
 				return
 			}
-			log.Printf("[IRAN] Forwarding user port %s -> %s", localPort, remoteAddr)
 			for {
 				userConn, err := ln.Accept()
 				if err != nil {
@@ -236,7 +217,6 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	defer tunnelConn.Close()
 	tuneTCP(tunnelConn)
 
-	// Send initial handshake with destination port
 	if err := writeEncryptedFrame(tunnelConn, portHeader, key); err != nil {
 		return
 	}
@@ -246,7 +226,7 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	go func() {
 		defer wg.Done()
 		defer tunnelConn.Close()
-		encryptStream(tunnelConn, userConn, key, nil)
+		encryptStream(tunnelConn, userConn, key)
 	}()
 	go func() {
 		defer wg.Done()
@@ -311,7 +291,7 @@ func readEncryptedFrame(src io.Reader, key []byte) ([]byte, error) {
 	return gcm.Open(nil, packet[:ns], packet[ns:], nil)
 }
 
-func encryptStream(dst io.Writer, src io.Reader, key []byte, prefix []byte) {
+func encryptStream(dst io.Writer, src io.Reader, key []byte) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
 	bufPtr := bufPool.Get().(*[]byte)
@@ -371,11 +351,28 @@ func decryptStream(dst io.Writer, src io.Reader, key []byte) {
 }
 EOF
 
-  echo -e "${CYAN}Compiling high-speed Intel Tunnel binary...${NC}"
   go build -ldflags="-s -w" -o "$INSTALL_DIR/intel-core" "$INSTALL_DIR/src/tunnel.go"
 }
 
+enable_bbr_silent() {
+  if [ ! -f /etc/sysctl.d/99-intel-tunnel.conf ]; then
+    cat << 'EOF' > /etc/sysctl.d/99-intel-tunnel.conf
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.ipv4.tcp_rmem=4096 87380 16777216
+net.ipv4.tcp_wmem=4096 65536 16777216
+net.ipv4.tcp_fastopen=3
+net.ipv4.tcp_tw_reuse=1
+net.core.somaxconn=65535
+EOF
+    sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-intel-tunnel.conf >/dev/null 2>&1 || true
+  fi
+}
+
 ensure_core_binary() {
+  enable_bbr_silent
   if [ ! -f "$INSTALL_DIR/intel-core" ]; then
     check_go
     write_and_build_go
@@ -385,10 +382,7 @@ ensure_core_binary() {
 apply_tunnel_service() {
   local TNAME="$1"
   local CONF_PATH="${TUNNELS_DIR}/${TNAME}.conf"
-  if [ ! -f "$CONF_PATH" ]; then
-    echo -e "${RED}Config not found for ${TNAME}${NC}"
-    return
-  fi
+  [ ! -f "$CONF_PATH" ] && return
 
   # shellcheck disable=SC1090
   source "$CONF_PATH"
@@ -411,75 +405,60 @@ WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
-  systemctl enable --now "${SVC_NAME}"
+  systemctl enable --now "${SVC_NAME}" >/dev/null 2>&1
   systemctl restart "${SVC_NAME}"
 }
 
 create_tunnel() {
   echo ""
-  echo -e "${CYAN}--- Create New Intel Tunnel ---${NC}"
-  read -rp "Enter Tunnel Name (English, e.g. main or germany1): " TNAME
+  read -rp "Tunnel Name (e.g. main): " TNAME
   TNAME=$(echo "$TNAME" | tr -cd 'a-zA-Z0-9_-')
-  if [ -z "$TNAME" ]; then
-    echo -e "${RED}Invalid tunnel name!${NC}"
-    return
-  fi
-  if [ -f "${TUNNELS_DIR}/${TNAME}.conf" ]; then
-    echo -e "${YELLOW}A tunnel named '${TNAME}' already exists! Manage it from option 2.${NC}"
+  if [ -z "$TNAME" ] || [ -f "${TUNNELS_DIR}/${TNAME}.conf" ]; then
+    echo -e "${RED}Invalid or duplicate name!${NC}"
     return
   fi
 
-  echo "Select Server Location:"
-  echo "1) Iran Server (Users connect here -> forwards to Kharej)"
-  echo "2) Kharej Server (Destination -> sends to local PasarGuard node)"
-  read -rp "Select [1-2]: " LOC_CHOICE
+  echo "1) Iran (Users -> Kharej)   2) Kharej (Tunnel -> PasarGuard)"
+  read -rp "Server [1-2]: " LOC_CHOICE
 
   if [ "$LOC_CHOICE" == "1" ]; then
     MODE="iran"
-    read -rp "Enter Kharej Server IP: " REMOTE_IP
-    read -rp "Enter Tunnel Port (default 8443): " TUNNEL_PORT
+    read -rp "Kharej IP: " REMOTE_IP
+    read -rp "Tunnel Port [8443]: " TUNNEL_PORT
     TUNNEL_PORT=${TUNNEL_PORT:-8443}
-    read -rp "Enter Forward Ports for Users (comma-separated, e.g. 2053,2083,443): " FORWARD_PORTS
+    read -rp "Forward Ports (e.g. 2053,443): " FORWARD_PORTS
     FORWARD_PORTS=${FORWARD_PORTS:-2053}
-    read -rp "Enter Tunnel Password (must match Kharej): " TUNNEL_PASS
+    read -rp "Tunnel Password: " TUNNEL_PASS
     TUNNEL_PASS=${TUNNEL_PASS:-MySuperSecretKey2026!}
   elif [ "$LOC_CHOICE" == "2" ]; then
     MODE="kharej"
-    read -rp "Enter Iran Server IP (for whitelist security, or 0.0.0.0 for any): " REMOTE_IP
+    read -rp "Allowed Iran IP [0.0.0.0 = All]: " REMOTE_IP
     REMOTE_IP=${REMOTE_IP:-0.0.0.0}
-    read -rp "Enter Tunnel Port (must match Iran, default 8443): " TUNNEL_PORT
+    read -rp "Tunnel Port [8443]: " TUNNEL_PORT
     TUNNEL_PORT=${TUNNEL_PORT:-8443}
-    read -rp "Enter PasarGuard Node Ports (comma-separated, e.g. 2053,2083,443): " FORWARD_PORTS
+    read -rp "PasarGuard Node Ports (e.g. 2053,443): " FORWARD_PORTS
     FORWARD_PORTS=${FORWARD_PORTS:-2053}
-    read -rp "Enter Tunnel Password (must match Iran): " TUNNEL_PASS
+    read -rp "Tunnel Password: " TUNNEL_PASS
     TUNNEL_PASS=${TUNNEL_PASS:-MySuperSecretKey2026!}
   else
     echo -e "${RED}Invalid choice!${NC}"
     return
   fi
 
-  cat << EOF > "${TUNNELS_DIR}/${TNAME}.conf"
-MODE="${MODE}"
-REMOTE_IP="${REMOTE_IP}"
-TUNNEL_PORT="${TUNNEL_PORT}"
-FORWARD_PORTS="${FORWARD_PORTS}"
-TUNNEL_PASS="${TUNNEL_PASS}"
-EOF
-
+  save_tunnel_conf "${TUNNELS_DIR}/${TNAME}.conf"
   apply_tunnel_service "$TNAME"
-  echo -e "${GREEN}Tunnel '${TNAME}' (${MODE}) created and started successfully!${NC}"
+  echo -e "${GREEN}Tunnel '${TNAME}' (${MODE}) started!${NC}"
 }
 
 manage_tunnels() {
   while true; do
     echo ""
-    echo -e "${CYAN}--- Manage Tunnels ---${NC}"
     shopt -s nullglob
     FILES=("${TUNNELS_DIR}"/*.conf)
     shopt -u nullglob
 
     if [ ${#FILES[@]} -eq 0 ]; then
-      echo -e "${YELLOW}No tunnels found. Create one from Option 1 first.${NC}"
+      echo -e "${YELLOW}No tunnels yet.${NC}"
       return
     fi
 
@@ -491,28 +470,20 @@ manage_tunnels() {
       TNAMES+=("$base")
       # shellcheck disable=SC1090
       source "$f"
-      local status
-      if systemctl is-active --quiet "intel-tun-${base}"; then
-        status="${GREEN}ACTIVE${NC}"
-      else
-        status="${RED}STOPPED${NC}"
-      fi
-      echo -e "${i}) ${CYAN}${base}${NC} [${MODE}] | Status: ${status} | Remote IP: ${REMOTE_IP} | Tunnel Port: ${TUNNEL_PORT} | Forward Ports: ${FORWARD_PORTS}"
+      local status="${RED}OFF${NC}"
+      systemctl is-active --quiet "intel-tun-${base}" && status="${GREEN}ON${NC}"
+      echo -e "${i}) ${CYAN}${base}${NC} [${MODE}] (${status}) | IP: ${REMOTE_IP} | TPort: ${TUNNEL_PORT} | FPorts: ${FORWARD_PORTS}"
       ((i++))
     done
-    echo "0) Back to Main Menu"
+    echo "0) Back"
 
-    read -rp "Select a tunnel number to edit/manage [0-$((i-1))]: " T_IDX
-    if [ "$T_IDX" == "0" ]; then
-      return
-    fi
+    read -rp "Select [0-$((i-1))]: " T_IDX
+    [ "$T_IDX" == "0" ] && return
     if ! [[ "$T_IDX" =~ ^[0-9]+$ ]] || [ "$T_IDX" -lt 1 ] || [ "$T_IDX" -gt ${#TNAMES[@]} ]; then
-      echo -e "${RED}Invalid selection!${NC}"
       continue
     fi
 
-    local SELECTED="${TNAMES[$((T_IDX-1))]}"
-    edit_single_tunnel "$SELECTED"
+    edit_single_tunnel "${TNAMES[$((T_IDX-1))]}"
   done
 }
 
@@ -524,100 +495,50 @@ edit_single_tunnel() {
     # shellcheck disable=SC1090
     source "$CONF_PATH"
     echo ""
-    echo -e "${CYAN}========================================${NC}"
-    echo -e "${CYAN}   Editing Tunnel: ${TNAME} (${MODE})   ${NC}"
-    echo -e "${CYAN}========================================${NC}"
-    if [ "$MODE" == "iran" ]; then
-      echo "1) Edit Kharej Server IP      [Current: ${REMOTE_IP}]"
-    else
-      echo "1) Edit Allowed Iran IP       [Current: ${REMOTE_IP}]"
-    fi
-    echo "2) Edit Tunnel Port           [Current: ${TUNNEL_PORT}]"
-    echo "3) Edit Forward Ports         [Current: ${FORWARD_PORTS}]"
-    echo "4) Edit Tunnel Password       [Current: ${TUNNEL_PASS}]"
-    echo "5) Edit Server Mode (Iran/Kharej) [Current: ${MODE}]"
-    echo "6) Restart This Tunnel"
-    echo "7) Check Service Status / Logs"
-    echo "8) Delete This Tunnel"
-    echo "0) Back to Tunnel List"
-    echo -e "${CYAN}========================================${NC}"
-    read -rp "Select an option [0-8]: " E_CHOICE
+    echo -e "${CYAN}--- Edit: ${TNAME} [${MODE}] ---${NC}"
+    echo "1) IP (${REMOTE_IP})"
+    echo "2) Tunnel Port (${TUNNEL_PORT})"
+    echo "3) Forward Ports (${FORWARD_PORTS})"
+    echo "4) Password (${TUNNEL_PASS})"
+    echo "5) Restart"
+    echo "6) Delete"
+    echo "0) Back"
+    read -rp "Select [0-6]: " E_CHOICE
 
     case "$E_CHOICE" in
       1)
-        read -rp "Enter new IP address: " NEW_IP
-        if [ -n "$NEW_IP" ]; then
-          REMOTE_IP="$NEW_IP"
-          save_tunnel_conf "$CONF_PATH"
-          apply_tunnel_service "$TNAME"
-          echo -e "${GREEN}IP updated and tunnel restarted!${NC}"
-        fi
+        read -rp "New IP: " NEW_IP
+        [ -n "$NEW_IP" ] && REMOTE_IP="$NEW_IP" && save_tunnel_conf "$CONF_PATH" && apply_tunnel_service "$TNAME" && echo -e "${GREEN}Updated!${NC}"
         ;;
       2)
-        read -rp "Enter new Tunnel Port: " NEW_TPORT
-        if [ -n "$NEW_TPORT" ]; then
-          TUNNEL_PORT="$NEW_TPORT"
-          save_tunnel_conf "$CONF_PATH"
-          apply_tunnel_service "$TNAME"
-          echo -e "${GREEN}Tunnel port updated and tunnel restarted!${NC}"
-        fi
+        read -rp "New Tunnel Port: " NEW_TPORT
+        [ -n "$NEW_TPORT" ] && TUNNEL_PORT="$NEW_TPORT" && save_tunnel_conf "$CONF_PATH" && apply_tunnel_service "$TNAME" && echo -e "${GREEN}Updated!${NC}"
         ;;
       3)
-        read -rp "Enter new Forward Ports (comma-separated, e.g. 2053,2083,443): " NEW_FPORTS
-        if [ -n "$NEW_FPORTS" ]; then
-          FORWARD_PORTS="$NEW_FPORTS"
-          save_tunnel_conf "$CONF_PATH"
-          apply_tunnel_service "$TNAME"
-          echo -e "${GREEN}Forward ports updated and tunnel restarted!${NC}"
-        fi
+        read -rp "New Forward Ports: " NEW_FPORTS
+        [ -n "$NEW_FPORTS" ] && FORWARD_PORTS="$NEW_FPORTS" && save_tunnel_conf "$CONF_PATH" && apply_tunnel_service "$TNAME" && echo -e "${GREEN}Updated!${NC}"
         ;;
       4)
-        read -rp "Enter new Tunnel Password: " NEW_PASS
-        if [ -n "$NEW_PASS" ]; then
-          TUNNEL_PASS="$NEW_PASS"
-          save_tunnel_conf "$CONF_PATH"
-          apply_tunnel_service "$TNAME"
-          echo -e "${GREEN}Password updated and tunnel restarted!${NC}"
-        fi
+        read -rp "New Password: " NEW_PASS
+        [ -n "$NEW_PASS" ] && TUNNEL_PASS="$NEW_PASS" && save_tunnel_conf "$CONF_PATH" && apply_tunnel_service "$TNAME" && echo -e "${GREEN}Updated!${NC}"
         ;;
       5)
-        echo "1) Iran (Bridge)   2) Kharej (Destination)"
-        read -rp "Select mode [1-2]: " M_CHOICE
-        if [ "$M_CHOICE" == "1" ]; then MODE="iran"; fi
-        if [ "$M_CHOICE" == "2" ]; then MODE="kharej"; fi
-        save_tunnel_conf "$CONF_PATH"
-        apply_tunnel_service "$TNAME"
-        echo -e "${GREEN}Mode updated to ${MODE} and restarted!${NC}"
+        systemctl restart "intel-tun-${TNAME}" && echo -e "${GREEN}Restarted!${NC}"
         ;;
       6)
-        systemctl restart "intel-tun-${TNAME}" && echo -e "${GREEN}Tunnel '${TNAME}' restarted.${NC}"
-        ;;
-      7)
-        systemctl status "intel-tun-${TNAME}" --no-pager || true
-        ;;
-      8)
-        read -rp "Are you sure you want to delete tunnel '${TNAME}'? (y/n): " CONFIRM
-        if [ "$CONFIRM" == "y" ] || [ "$CONFIRM" == "Y" ]; then
-          systemctl disable --now "intel-tun-${TNAME}" 2>/dev/null || true
-          rm -f "/etc/systemd/system/intel-tun-${TNAME}.service" "$CONF_PATH"
-          systemctl daemon-reload
-          echo -e "${YELLOW}Tunnel '${TNAME}' deleted.${NC}"
-          return
-        fi
-        ;;
-      0)
+        systemctl disable --now "intel-tun-${TNAME}" 2>/dev/null || true
+        rm -f "/etc/systemd/system/intel-tun-${TNAME}.service" "$CONF_PATH"
+        systemctl daemon-reload
+        echo -e "${YELLOW}Deleted.${NC}"
         return
         ;;
-      *)
-        echo -e "${RED}Invalid option!${NC}"
-        ;;
+      0) return ;;
     esac
   done
 }
 
 save_tunnel_conf() {
-  local CONF_PATH="$1"
-  cat << EOF > "$CONF_PATH"
+  cat << EOF > "$1"
 MODE="${MODE}"
 REMOTE_IP="${REMOTE_IP}"
 TUNNEL_PORT="${TUNNEL_PORT}"
@@ -626,45 +547,19 @@ TUNNEL_PASS="${TUNNEL_PASS}"
 EOF
 }
 
-enable_bbr_and_optimize() {
-  cat << 'EOF' > /etc/sysctl.d/99-intel-tunnel.conf
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
-net.ipv4.tcp_rmem=4096 87380 16777216
-net.ipv4.tcp_wmem=4096 65536 16777216
-net.ipv4.tcp_fastopen=3
-net.ipv4.tcp_tw_reuse=1
-net.core.somaxconn=65535
-EOF
-  sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-intel-tunnel.conf
-  echo -e "${GREEN}BBR & High-Speed Kernel Network Buffers enabled!${NC}"
-}
-
 update_tunnel() {
-  load_config
   OLD_VER=$(get_current_version)
-  echo -e "${CYAN}Current Installed Version:${NC} v${OLD_VER}"
-  echo -e "${CYAN}Current GitHub Raw URL:${NC} ${REPO_RAW_URL}"
-  read -rp "Press Enter to update from this URL (or type new URL): " INPUT_URL
-  if [ -n "$INPUT_URL" ]; then
-    REPO_RAW_URL="$INPUT_URL"
-    cat << EOF > "$CONFIG_FILE"
-REPO_RAW_URL="${REPO_RAW_URL}"
-EOF
-  fi
-
   TMP_SCRIPT="/tmp/intel-tunnel-update.sh"
-  echo -e "${CYAN}Downloading latest version from GitHub...${NC}"
+  echo -e "${CYAN}Updating from GitHub...${NC}"
+
   if ! curl -fsSL "$REPO_RAW_URL" -o "$TMP_SCRIPT"; then
-    echo -e "${RED}Failed to download from GitHub.${NC}"
+    echo -e "${RED}Download failed!${NC}"
     rm -f "$TMP_SCRIPT"
     return
   fi
 
   if ! head -n 1 "$TMP_SCRIPT" | grep -q "#!/usr/bin/env bash"; then
-    echo -e "${RED}Invalid script file downloaded. Aborting.${NC}"
+    echo -e "${RED}Invalid file on GitHub!${NC}"
     rm -f "$TMP_SCRIPT"
     return
   fi
@@ -689,15 +584,11 @@ EOF
   done
   shopt -u nullglob
 
-  echo -e "${GREEN}Updated successfully! Version: v${OLD_VER} -> v${NEW_VER}${NC}"
+  echo -e "${GREEN}Updated: v${OLD_VER} -> v${NEW_VER}${NC}"
   exec "$INSTALL_DIR/menu.sh"
 }
 
 uninstall_all() {
-  read -rp "Uninstall all Intel Tunnels and remove 'oo'? (y/n): " CONFIRM
-  if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
-    return
-  fi
   shopt -s nullglob
   for f in "${TUNNELS_DIR}"/*.conf; do
     local base
@@ -708,37 +599,29 @@ uninstall_all() {
   shopt -u nullglob
   systemctl daemon-reload
   rm -rf "$INSTALL_DIR" "$BIN_ALIAS"
-  echo -e "${YELLOW}All Intel Tunnels and 'oo' shortcut removed.${NC}"
+  echo -e "${YELLOW}Uninstalled.${NC}"
   exit 0
 }
 
 setup_env
-load_config
 CUR_VER=$(get_current_version)
 
 while true; do
   echo ""
-  echo -e "${CYAN}========================================${NC}"
-  echo -e "${CYAN}   Intel Dedicated Tunnel (v${CUR_VER})    ${NC}"
-  echo -e "${CYAN}   (Type 'oo' anytime to open menu)     ${NC}"
-  echo -e "${CYAN}========================================${NC}"
-  echo "1) Create New Tunnel (Iran / Kharej)"
-  echo "2) Manage & Edit Tunnels"
-  echo "3) Enable BBR & High-Speed Network Boost"
-  echo "4) Update Tunnel from GitHub"
-  echo "5) Uninstall Everything"
+  echo -e "${CYAN}=== Intel Tunnel (v${CUR_VER}) ===${NC}"
+  echo "1) Create Tunnel"
+  echo "2) Manage Tunnels"
+  echo "3) Update"
+  echo "4) Uninstall"
   echo "0) Exit"
-  echo -e "${CYAN}========================================${NC}"
-  read -rp "Select an option [0-5]: " CHOICE
+  read -rp "Select [0-4]: " CHOICE
 
   case "$CHOICE" in
     1) create_tunnel ;;
     2) manage_tunnels ;;
-    3) enable_bbr_and_optimize ;;
-    4) update_tunnel ;;
-    5) uninstall_all ;;
+    3) update_tunnel ;;
+    4) uninstall_all ;;
     0) exit 0 ;;
-    *) echo -e "${RED}Invalid option!${NC}" ;;
   esac
 done
-درحال تحلیل
+در کد پردازش و تحلیل شد
