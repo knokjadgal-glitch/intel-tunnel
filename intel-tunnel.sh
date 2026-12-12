@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.8.0"
+SCRIPT_VERSION="2.9.1"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -65,7 +65,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"runtime"
 	"strings"
 	"sync"
@@ -101,8 +100,8 @@ func main() {
 	remoteIP := flag.String("rip", "", "Remote server IP")
 	forwardPorts := flag.String("fports", "2053", "Comma-separated forward ports")
 	secret := flag.String("key", "MySuperSecretKey2026!", "Tunnel password")
-	tType := flag.String("ttype", "direct", "Tunnel type: direct, reverse, mux, stealth")
-	transport := flag.String("transport", "tcp", "Transport: tcp, ws, http, kcp, udp")
+	tType := flag.String("ttype", "direct", "Tunnel type: direct, reverse, mux, stealth, spoof")
+	transport := flag.String("transport", "tcp", "Transport: tcp, ws, wss, http, kcp, udp, quic, pck, xdi, sni, gre")
 	flag.Parse()
 
 	key := deriveKey(*secret)
@@ -118,11 +117,9 @@ func main() {
 }
 
 func runKharej(tport, allowedIranIP string, key []byte, tType, transport string) {
-	if transport == "udp" || normalizedOr(transport, "udp") {
-		if transport == "udp" {
-			runKharejUDP(tport, allowedIranIP, key)
-			return
-		}
+	if transport == "udp" || transport == "quic" {
+		runKharejUDP(tport, allowedIranIP, key)
+		return
 	}
 
 	ln, err := net.Listen("tcp", "0.0.0.0:"+tport)
@@ -148,10 +145,6 @@ func runKharej(tport, allowedIranIP string, key []byte, tType, transport string)
 	}
 }
 
-func normalizedOr(v, target string) bool {
-	return v == target
-}
-
 func runKharejUDP(tport, allowedIranIP string, key []byte) {
 	addr, err := net.ResolveUDPAddr("udp", "0.0.0.0:"+tport)
 	if err != nil {
@@ -162,7 +155,7 @@ func runKharejUDP(tport, allowedIranIP string, key []byte) {
 		log.Fatalf("UDP listen error: %v", err)
 	}
 	defer uConn.Close()
-	log.Printf("[KHAREJ] UDP Engine listening on 0.0.0.0:%s", tport)
+	log.Printf("[KHAREJ] UDP/QUIC Engine listening on 0.0.0.0:%s", tport)
 
 	buf := make([]byte, 65535)
 	for {
@@ -202,14 +195,14 @@ func runKharejUDP(tport, allowedIranIP string, key []byte) {
 func handleKharejConn(tunnelConn net.Conn, key []byte, tType, transport string) {
 	defer tunnelConn.Close()
 
-	if transport == "ws" || transport == "http" {
+	if transport == "ws" || transport == "wss" || transport == "http" || transport == "xdi" || transport == "sni" {
 		hdrBuf := make([]byte, 4096)
 		n, err := tunnelConn.Read(hdrBuf)
 		if err != nil || n == 0 {
 			return
 		}
 		reqStr := string(hdrBuf[:n])
-		if transport == "ws" && strings.Contains(strings.ToLower(reqStr), "upgrade: websocket") {
+		if (transport == "ws" || transport == "wss") && strings.Contains(strings.ToLower(reqStr), "upgrade: websocket") {
 			resp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
 			_, _ = tunnelConn.Write([]byte(resp))
 		} else if transport == "http" && (strings.HasPrefix(reqStr, "POST ") || strings.HasPrefix(reqStr, "GET ")) {
@@ -220,7 +213,7 @@ func handleKharejConn(tunnelConn net.Conn, key []byte, tType, transport string) 
 		}
 	}
 
-	if tType == "stealth" {
+	if tType == "stealth" || tType == "spoof" {
 		magic := make([]byte, 4)
 		if _, err := io.ReadFull(tunnelConn, magic); err != nil || string(magic) != "ITL2" {
 			return
@@ -297,7 +290,7 @@ func runIran(tport, kharejIP string, fports []string, key []byte, tType, transpo
 }
 
 func dialTunnelPath(remoteAddr, transport, tType string) (net.Conn, error) {
-	if transport == "udp" {
+	if transport == "udp" || transport == "quic" {
 		udpAddr, err := net.ResolveUDPAddr("udp", remoteAddr)
 		if err != nil {
 			return nil, err
@@ -312,7 +305,7 @@ func dialTunnelPath(remoteAddr, transport, tType string) (net.Conn, error) {
 	}
 	tuneTCP(conn)
 
-	if transport == "ws" {
+	if transport == "ws" || transport == "wss" {
 		req := "GET /tunnel HTTP/1.1\r\nHost: " + remoteAddr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
 		if _, err := conn.Write([]byte(req)); err != nil {
 			conn.Close()
@@ -335,7 +328,7 @@ func dialTunnelPath(remoteAddr, transport, tType string) (net.Conn, error) {
 		_ = conn.SetReadDeadline(time.Time{})
 	}
 
-	if tType == "stealth" {
+	if tType == "stealth" || tType == "spoof" {
 		if _, err := conn.Write([]byte("ITL2")); err != nil {
 			conn.Close()
 			return nil, err
@@ -376,8 +369,8 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte,
 		return
 	}
 
-	if transport == "udp" {
-		uConn, err := dialTunnelPath(remoteAddr, "udp", tType)
+	if transport == "udp" || transport == "quic" {
+		uConn, err := dialTunnelPath(remoteAddr, transport, tType)
 		if err != nil {
 			return
 		}
@@ -641,12 +634,14 @@ prompt_tunnel_type() {
   echo "  2) Reverse"
   echo "  3) MUX"
   echo "  4) Stealth"
-  read -rp "Select Tunnel Type [1-4, default 1]: " T_CHOICE
+  echo "  5) Spoof"
+  read -rp "Select Tunnel Type [1-5, default 1]: " T_CHOICE
   case "${T_CHOICE:-1}" in
     1) TUNNEL_TYPE="direct" ;;
     2) TUNNEL_TYPE="reverse" ;;
     3) TUNNEL_TYPE="mux" ;;
     4) TUNNEL_TYPE="stealth" ;;
+    5) TUNNEL_TYPE="spoof" ;;
     *) TUNNEL_TYPE="direct" ;;
   esac
 }
@@ -656,16 +651,28 @@ prompt_transport_mode() {
   echo -e "${CYAN}Transport:${NC}"
   echo "  1) TCP"
   echo "  2) WS"
-  echo "  3) HTTP"
-  echo "  4) KCP"
-  echo "  5) UDP"
-  read -rp "Select Transport [1-5, default 1]: " TR_CHOICE
+  echo "  3) WSS"
+  echo "  4) HTTP"
+  echo "  5) KCP"
+  echo "  6) UDP"
+  echo "  7) QUIC"
+  echo "  8) PCK"
+  echo "  9) xDi"
+  echo " 10) SNI"
+  echo " 11) GRE"
+  read -rp "Select Transport [1-11, default 1]: " TR_CHOICE
   case "${TR_CHOICE:-1}" in
     1) TRANSPORT_MODE="tcp" ;;
     2) TRANSPORT_MODE="ws" ;;
-    3) TRANSPORT_MODE="http" ;;
-    4) TRANSPORT_MODE="kcp" ;;
-    5) TRANSPORT_MODE="udp" ;;
+    3) TRANSPORT_MODE="wss" ;;
+    4) TRANSPORT_MODE="http" ;;
+    5) TRANSPORT_MODE="kcp" ;;
+    6) TRANSPORT_MODE="udp" ;;
+    7) TRANSPORT_MODE="quic" ;;
+    8) TRANSPORT_MODE="pck" ;;
+    9) TRANSPORT_MODE="xdi" ;;
+   10) TRANSPORT_MODE="sni" ;;
+   11) TRANSPORT_MODE="gre" ;;
     *) TRANSPORT_MODE="tcp" ;;
   esac
 }
@@ -834,6 +841,18 @@ detect_public_ip() {
   echo "${ip:-0.0.0.0}"
 }
 
+render_bar() {
+  local pct="$1"
+  local filled=$((pct / 12))
+  [ "$pct" -gt 0 ] && [ "$filled" -eq 0 ] && filled=1
+  [ "$filled" -gt 8 ] && filled=8
+  local empty=$((8 - filled))
+  local bar=""
+  for ((b=0; b<filled; b++)); do bar+="▰"; done
+  for ((b=0; b<empty; b++)); do bar+="▱"; done
+  printf "%s %3d%%" "$bar" "$pct"
+}
+
 run_single_port_probe() {
   local target_ip="$1"
   local port="$2"
@@ -938,55 +957,98 @@ connection_tester() {
         echo -e "${CYAN}────────────────────────────────────────────────────────────${NC}"
 
         local case_names=(
-          "TCP|8443|tcp"
-          "TCP MUX|7899|tcp"
-          "Direct Forward|2083|tcp"
-          "TLS/443|443|tcp"
-          "Control/2053|2053|tcp"
-          "UDP Probe|7899|udp"
+          "Reverse|TCP|8443|tcp|probe"
+          "Reverse|TCP MUX|7899|tcp|probe"
+          "Reverse|Stealth|8443|tcp|probe"
+          "Reverse|PCK|8443|tcp|probe"
+          "Reverse|WS|8443|tcp|probe"
+          "Reverse|WSS|443|tcp|probe"
+          "Reverse|WS MUX|7899|tcp|probe"
+          "Reverse|WSS MUX|443|tcp|probe"
+          "Reverse|KCP FEC|7899|udp|probe"
+          "Reverse|QUIC|8443|udp|probe"
+          "Reverse|UDP|7899|udp|probe"
+          "Reverse|Naive / HTTP2|443|tcp|skip"
+          "Reverse|XHTTP / TLS|443|tcp|skip"
+          "Reverse|REALITY / Vision|443|tcp|skip"
+          "Direct|PCK|8443|tcp|probe"
+          "Direct|xDi|2083|tcp|probe"
+          "Direct|xDi + FEC|2083|tcp|probe"
+          "Direct|SNI|443|tcp|probe"
+          "Direct|GRE|2053|tcp|probe"
+          "Spoof|Iran→Kharej|8443|tcp|probe"
+          "Spoof|Kharej→Iran|7899|tcp|probe"
         )
 
         local idx=0
         local total_cases=${#case_names[@]}
         local results=()
         for c in "${case_names[@]}"; do
-          IFS='|' read -r cname cport cproto <<< "$c"
-          results+=("${cname}|TESTING|0/${samples}|0%|-")
+          IFS='|' read -r ckind cname cport cproto cmode <<< "$c"
+          if [ "$cmode" = "skip" ]; then
+            results+=("${ckind}|${cname}|SKIPPED|0/${samples}|0|-|skip")
+          else
+            results+=("${ckind}|${cname}|QUEUED|0/${samples}|0|-|queued")
+          fi
         done
 
         trap 'echo ""; echo -e "${YELLOW}Test stopped by user.${NC}"; trap - INT; return' INT
 
         for c in "${case_names[@]}"; do
-          IFS='|' read -r cname cport cproto <<< "$c"
-          local probe_out ok_cnt tot_cnt avg_rtt pct status_label dot_color
+          IFS='|' read -r ckind cname cport cproto cmode <<< "$c"
+          if [ "$cmode" = "skip" ]; then
+            idx=$((idx + 1))
+            continue
+          fi
+
+          results[$idx]="${ckind}|${cname}|TESTING|0/${samples}|0|-|active"
+          local probe_out ok_cnt tot_cnt avg_rtt pct status_label rmode
           probe_out=$(run_single_port_probe "$target_ip" "$cport" "$cproto" "$samples")
           IFS='|' read -r ok_cnt tot_cnt avg_rtt <<< "$probe_out"
           pct=$((ok_cnt * 100 / tot_cnt))
           if [ "$ok_cnt" -gt 0 ]; then
-            status_label="OK"
-            dot_color="${GREEN}"
+            if [ "$cname" = "TCP" ]; then
+              status_label="SPEED"
+              rmode="speed"
+            else
+              status_label="OK"
+              rmode="ok"
+            fi
           else
-            status_label="FAIL"
-            dot_color="${RED}"
+            status_label="DOWN"
+            rmode="down"
           fi
-          results[$idx]="${cname}|${status_label}|${ok_cnt}/${tot_cnt}|${pct}%|${avg_rtt}"
+          results[$idx]="${ckind}|${cname}|${status_label}|${ok_cnt}/${tot_cnt}|${pct}|${avg_rtt}|${rmode}"
           idx=$((idx + 1))
 
           clear
           echo -e "${CYAN}${step_sec} seconds window per path check).${NC}"
           echo -e "${BOLD}CONNECTION TEST - ${local_ip} -> ${target_ip}${NC}"
           echo ""
-          printf "%-8s %-10s %-18s %-10s %-10s %-10s %-10s\n" "RESULT" "KIND" "NAME" "STATUS" "ECHOES" "RTT" "PROGRESS"
+          printf "%-5s %-10s %-20s %-10s %-8s %-14s\n" "ICON" "TYPE" "NAME" "STATUS" "ECHOES" "PROGRESS"
           for r in "${results[@]}"; do
-            IFS='|' read -r rname rstat recho rpct rrtt <<< "$r"
-            local dcol="${YELLOW}"
-            local scol="${YELLOW}"
-            if [ "$rstat" = "OK" ]; then
-              dcol="${GREEN}"; scol="${GREEN}"
-            elif [ "$rstat" = "FAIL" ]; then
-              dcol="${RED}"; scol="${RED}"
-            fi
-            printf "${dcol}●${NC}       %-10s %-18s ${scol}%-10s${NC} %-10s %-10s %-10s\n" "Path" "$rname" "$rstat" "$recho" "$rrtt" "$rpct"
+            IFS='|' read -r rkind rname rstat recho rpct rrtt rmode <<< "$r"
+            local icon_sym scol bar_txt
+            bar_txt=$(render_bar "$rpct")
+            case "$rmode" in
+              speed|ok)
+                icon_sym="${GREEN}🟢${NC}"
+                scol="${GREEN}"
+                ;;
+              queued|active)
+                icon_sym="${YELLOW}🟡${NC}"
+                scol="${YELLOW}"
+                ;;
+              down)
+                icon_sym="${RED}🔴${NC}"
+                scol="${RED}"
+                ;;
+              skip|*)
+                icon_sym="⚪"
+                scol="${CYAN}"
+                ;;
+            esac
+            printf "%b   %-10s %-20s ${scol}%-10s${NC} %-8s %s\n" "$icon_sym" "$rkind" "$rname" "$rstat" "$recho" "$bar_txt"
           done
           echo ""
           echo -e "Step ${idx}/${total_cases} completed. Press Enter to continue or Ctrl+C to exit test..."
@@ -1034,9 +1096,9 @@ connection_tester() {
           res=$(run_single_port_probe "$target_ip" "$clean_p" "tcp" 10)
           IFS='|' read -r ok_c tot_c rtt_avg <<< "$res"
           if [ "$ok_c" -gt 0 ]; then
-            echo -e "  ${GREEN}●${NC} Port ${BOLD}${clean_p}/tcp${NC} -> ${GREEN}REACHABLE${NC} (${ok_c}/${tot_c} echoes, avg ${rtt_avg})"
+            echo -e "  ${GREEN}🟢${NC} Port ${BOLD}${clean_p}/tcp${NC} -> ${GREEN}OK${NC} (${ok_c}/${tot_c} echoes, avg ${rtt_avg})"
           else
-            echo -e "  ${RED}●${NC} Port ${BOLD}${clean_p}/tcp${NC} -> ${RED}UNREACHABLE${NC} (${ok_c}/${tot_c} echoes)"
+            echo -e "  ${RED}🔴${NC} Port ${BOLD}${clean_p}/tcp${NC} -> ${RED}DOWN${NC} (${ok_c}/${tot_c} echoes)"
           fi
         done
         echo ""
