@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.3.0"
 INSTALL_DIR="/opt/intel-tunnel"
 TUNNELS_DIR="${INSTALL_DIR}/tunnels"
 BIN_ALIAS="/usr/local/bin/oo"
@@ -71,9 +71,9 @@ import (
 )
 
 const (
-	chunkSize    = 128 * 1024
-	socketBuf    = 8 * 1024 * 1024
-	maxFrameSize = 16 * 1024 * 1024
+	chunkSize    = 256 * 1024
+	socketBuf    = 16 * 1024 * 1024
+	maxFrameSize = 32 * 1024 * 1024
 )
 
 func deriveKey(secret string) []byte {
@@ -116,7 +116,7 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 	if err != nil {
 		log.Fatalf("Listen error: %v", err)
 	}
-	log.Printf("[KHAREJ] High-Speed Engine listening on 0.0.0.0:%s", tport)
+	log.Printf("[KHAREJ] Turbo Engine listening on 0.0.0.0:%s", tport)
 
 	for {
 		conn, err := ln.Accept()
@@ -138,7 +138,9 @@ func runKharej(tport, allowedIranIP string, key []byte) {
 func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	defer tunnelConn.Close()
 
-	br := bufio.NewReaderSize(tunnelConn, 256*1024)
+	br := bufio.NewReaderSize(tunnelConn, 512*1024)
+	bw := bufio.NewWriterSize(tunnelConn, 512*1024)
+
 	firstPayload, err := readEncryptedFrame(br, key)
 	if err != nil || len(firstPayload) < 2 {
 		return
@@ -169,8 +171,9 @@ func handleKharejConn(tunnelConn net.Conn, key []byte) {
 	}()
 	go func() {
 		defer wg.Done()
+		defer bw.Flush()
 		defer tunnelConn.Close()
-		encryptStream(tunnelConn, localConn, key)
+		encryptStream(bw, localConn, key)
 	}()
 	wg.Wait()
 }
@@ -224,17 +227,23 @@ func handleIranUser(userConn net.Conn, remoteAddr, localPort string, key []byte)
 	defer tunnelConn.Close()
 	tuneTCP(tunnelConn)
 
-	if err := writeEncryptedFrame(tunnelConn, portHeader, key); err != nil {
+	bw := bufio.NewWriterSize(tunnelConn, 512*1024)
+	br := bufio.NewReaderSize(tunnelConn, 512*1024)
+
+	if err := writeEncryptedFrame(bw, portHeader, key); err != nil {
+		return
+	}
+	if err := bw.Flush(); err != nil {
 		return
 	}
 
-	br := bufio.NewReaderSize(tunnelConn, 256*1024)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer bw.Flush()
 		defer tunnelConn.Close()
-		encryptStream(tunnelConn, userConn, key)
+		encryptStream(bw, userConn, key)
 	}()
 	go func() {
 		defer wg.Done()
@@ -306,7 +315,7 @@ func readEncryptedFrame(src io.Reader, key []byte) ([]byte, error) {
 	return gcm.Open(nil, packet[:ns], packet[ns:], nil)
 }
 
-func encryptStream(dst io.Writer, src io.Reader, key []byte) {
+func encryptStream(dst *bufio.Writer, src io.Reader, key []byte) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
 	ns := gcm.NonceSize()
@@ -335,14 +344,23 @@ func encryptStream(dst io.Writer, src io.Reader, key []byte) {
 			if _, wErr := dst.Write(outBuf[:4+totalCipherLen]); wErr != nil {
 				return
 			}
+			if src.Read == nil {
+				break
+			}
+			if len(outBuf[:4+totalCipherLen]) >= 64*1024 || err != nil {
+				if fErr := dst.Flush(); fErr != nil {
+					return
+				}
+			}
 		}
 		if err != nil {
+			_ = dst.Flush()
 			return
 		}
 	}
 }
 
-func decryptStream(dst io.Writer, src io.Reader, key []byte) {
+func decryptStream(dst io.Writer, src *bufio.Reader, key []byte) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
 	ns := gcm.NonceSize()
@@ -391,16 +409,17 @@ optimize_kernel_network() {
   cat << 'EOF' > /etc/sysctl.d/99-intel-tunnel.conf
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
-net.core.rmem_max=33554432
-net.core.wmem_max=33554432
-net.core.rmem_default=1048576
-net.core.wmem_default=1048576
-net.ipv4.tcp_rmem=4096 1048576 33554432
-net.ipv4.tcp_wmem=4096 1048576 33554432
+net.core.rmem_max=67108864
+net.core.wmem_max=67108864
+net.core.rmem_default=2097152
+net.core.wmem_default=2097152
+net.ipv4.tcp_rmem=4096 2097152 67108864
+net.ipv4.tcp_wmem=4096 2097152 67108864
 net.ipv4.tcp_fastopen=3
 net.ipv4.tcp_tw_reuse=1
 net.ipv4.tcp_slow_start_after_idle=0
 net.ipv4.tcp_mtu_probing=1
+net.ipv4.tcp_notsent_lowat=16384
 net.core.somaxconn=65535
 net.core.netdev_max_backlog=65535
 EOF
@@ -436,7 +455,7 @@ Restart=always
 RestartSec=1
 LimitNOFILE=1048576
 CPUSchedulingPolicy=other
-Nice=-10
+Nice=-15
 
 [Install]
 WantedBy=multi-user.target
@@ -456,7 +475,7 @@ create_tunnel() {
     return
   fi
 
-  echo "1) Iran (Users -> Kharej)   2) Kharej (Tunnel -> PasarGuard)"
+  echo "1) Iran   2) Kharej"
   read -rp "Server [1-2]: " LOC_CHOICE
 
   if [ "$LOC_CHOICE" == "1" ]; then
