@@ -1,9 +1,19 @@
+
+
+
+نماد SH
+intel-tunnel
 #!/usr/bin/env bash
 set -e
 
+SCRIPT_VERSION="1.2.0"
 INSTALL_DIR="/opt/intel-tunnel"
 BIN_ALIAS="/usr/local/bin/oo"
 SERVICE_NAME="intel-tunnel"
+VERSION_FILE="${INSTALL_DIR}/version.txt"
+
+DEFAULT_REPO_RAW_URL="https://raw.githubusercontent.com/knokjadgal-glitch/intel-tunnel/main/intel-tunnel.sh"
+CONFIG_FILE="${INSTALL_DIR}/tunnel.conf"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -18,9 +28,35 @@ fi
 
 setup_alias() {
   mkdir -p "$INSTALL_DIR"
-  cp -f "$0" "$INSTALL_DIR/menu.sh" 2>/dev/null || true
-  chmod +x "$INSTALL_DIR/menu.sh" 2>/dev/null || true
-  ln -sf "$INSTALL_DIR/menu.sh" "$BIN_ALIAS"
+  echo "$SCRIPT_VERSION" > "$VERSION_FILE"
+  if [ -f "$0" ] && [ "$0" != "$INSTALL_DIR/menu.sh" ]; then
+    cp -f "$0" "$INSTALL_DIR/menu.sh"
+  fi
+  if [ -f "$INSTALL_DIR/menu.sh" ]; then
+    chmod +x "$INSTALL_DIR/menu.sh"
+    ln -sf "$INSTALL_DIR/menu.sh" "$BIN_ALIAS"
+  fi
+  if [ ! -f "$CONFIG_FILE" ]; then
+    cat << EOF > "$CONFIG_FILE"
+REPO_RAW_URL="${DEFAULT_REPO_RAW_URL}"
+EOF
+  fi
+}
+
+load_config() {
+  if [ -f "$CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+  fi
+  REPO_RAW_URL="${REPO_RAW_URL:-$DEFAULT_REPO_RAW_URL}"
+}
+
+get_current_version() {
+  if [ -f "$VERSION_FILE" ]; then
+    cat "$VERSION_FILE"
+  else
+    echo "$SCRIPT_VERSION"
+  fi
 }
 
 check_go() {
@@ -353,6 +389,58 @@ restart_service() {
   systemctl restart ${SERVICE_NAME} && echo -e "${GREEN}Service restarted.${NC}"
 }
 
+update_tunnel() {
+  load_config
+  OLD_VER=$(get_current_version)
+  echo -e "${CYAN}Current Installed Version:${NC} v${OLD_VER}"
+  echo -e "${CYAN}Current GitHub Raw URL:${NC} ${REPO_RAW_URL}"
+  read -rp "Enter/Confirm GitHub Raw URL for intel-tunnel.sh (or press Enter to keep current): " INPUT_URL
+  if [ -n "$INPUT_URL" ]; then
+    REPO_RAW_URL="$INPUT_URL"
+    cat << EOF > "$CONFIG_FILE"
+REPO_RAW_URL="${REPO_RAW_URL}"
+EOF
+  fi
+
+  TMP_SCRIPT="/tmp/intel-tunnel-update.sh"
+  echo -e "${CYAN}Downloading latest version from GitHub...${NC}"
+  if ! curl -fsSL "$REPO_RAW_URL" -o "$TMP_SCRIPT"; then
+    echo -e "${RED}Failed to download script from GitHub. Check URL or network access.${NC}"
+    rm -f "$TMP_SCRIPT"
+    return
+  fi
+
+  if ! head -n 1 "$TMP_SCRIPT" | grep -q "#!/usr/bin/env bash"; then
+    echo -e "${RED}Downloaded file does not look like a valid bash script. Aborting.${NC}"
+    rm -f "$TMP_SCRIPT"
+    return
+  fi
+
+  NEW_VER=$(grep -m 1 '^SCRIPT_VERSION=' "$TMP_SCRIPT" | cut -d'"' -f2)
+  NEW_VER=${NEW_VER:-unknown}
+
+  chmod +x "$TMP_SCRIPT"
+  cp -f "$TMP_SCRIPT" "$INSTALL_DIR/menu.sh"
+  ln -sf "$INSTALL_DIR/menu.sh" "$BIN_ALIAS"
+  echo "$NEW_VER" > "$VERSION_FILE"
+  rm -f "$TMP_SCRIPT"
+
+  write_sources
+  if [ -f "$INSTALL_DIR/intel-server" ] && command -v go >/dev/null 2>&1; then
+    go build -ldflags="-s -w" -o "$INSTALL_DIR/intel-server" "$INSTALL_DIR/src/server.go"
+  fi
+  if [ -f "$INSTALL_DIR/intel-client" ] && command -v go >/dev/null 2>&1; then
+    go build -ldflags="-s -w" -o "$INSTALL_DIR/intel-client" "$INSTALL_DIR/src/client.go"
+  fi
+
+  if systemctl list-unit-files | grep -q "^${SERVICE_NAME}.service"; then
+    systemctl restart ${SERVICE_NAME} || true
+  fi
+
+  echo -e "${GREEN}Updated successfully! Version: v${OLD_VER} -> v${NEW_VER}${NC}"
+  exec "$INSTALL_DIR/menu.sh"
+}
+
 uninstall_all() {
   systemctl disable --now ${SERVICE_NAME} 2>/dev/null || true
   rm -f /etc/systemd/system/${SERVICE_NAME}.service
@@ -363,11 +451,13 @@ uninstall_all() {
 }
 
 setup_alias
+load_config
+CUR_VER=$(get_current_version)
 
 while true; do
   echo ""
   echo -e "${CYAN}========================================${NC}"
-  echo -e "${CYAN}      Intel Dedicated Tunnel Menu       ${NC}"
+  echo -e "${CYAN}   Intel Dedicated Tunnel (v${CUR_VER})    ${NC}"
   echo -e "${CYAN}   (Type 'oo' anytime to open menu)     ${NC}"
   echo -e "${CYAN}========================================${NC}"
   echo "1) Install & Configure Server (Kharej / Destination)"
@@ -375,10 +465,11 @@ while true; do
   echo "3) Enable BBR (Boost Tunnel Speed)"
   echo "4) Check Tunnel Status"
   echo "5) Restart Tunnel Service"
-  echo "6) Uninstall Everything"
+  echo "6) Update Tunnel from GitHub"
+  echo "7) Uninstall Everything"
   echo "0) Exit"
   echo -e "${CYAN}========================================${NC}"
-  read -rp "Select an option [0-6]: " CHOICE
+  read -rp "Select an option [0-7]: " CHOICE
 
   case "$CHOICE" in
     1) install_server ;;
@@ -386,8 +477,10 @@ while true; do
     3) enable_bbr ;;
     4) service_status ;;
     5) restart_service ;;
-    6) uninstall_all ;;
+    6) update_tunnel ;;
+    7) uninstall_all ;;
     0) exit 0 ;;
     *) echo -e "${RED}Invalid option!${NC}" ;;
   esac
 done
+درحال تحلیل
